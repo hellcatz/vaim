@@ -1,0 +1,20 @@
+[package]
+name = "vaim"
+version = "0.1.92"
+edition = "2021"
+rust-version = "1.87"
+license = "MIT"
+description = "VerusHash miner. One Stratum pool, in-process workers. Hashes VerusHash 2.3 and refuses a solution version below 9."
+
+[features]
+# Off unless requested. ./build.sh passes this only when given --opencl.
+opencl = []
+
+[dependencies]
+libc = "0.2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-native-certs = "0.8"
+serde_json = "1"
+
+[build-dependencies]
+cc = "1"

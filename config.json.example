@@ -1,0 +1,71 @@
+{
+  "algo": "verus",
+  "trust-pool": false,
+  "url": "stratum+ssl://na.luckpool.net:3958",
+  "user": "REpxm9bCLMiHRNVPA9unPBWixie7uHFA5C",
+  "pass": "x",
+  "userpass": "REpxm9bCLMiHRNVPA9unPBWixie7uHFA5C:x",
+  "name": "vaim",
+  "disabled": false,
+  "pools": [
+    {
+      "url": "stratum+ssl://na.luckpool.net:3958",
+      "user": "REpxm9bCLMiHRNVPA9unPBWixie7uHFA5C",
+      "pass": "x",
+      "userpass": "REpxm9bCLMiHRNVPA9unPBWixie7uHFA5C:x",
+      "algo": "verus",
+      "trust-pool": false,
+      "name": "na",
+      "disabled": false,
+      "time-limit": 0,
+      "shares-limit": 0
+    },
+    {
+      "url": "stratum+ssl://eu.luckpool.net:3958",
+      "user": "REpxm9bCLMiHRNVPA9unPBWixie7uHFA5C",
+      "pass": "x",
+      "name": "eu",
+      "disabled": false
+    },
+    {
+      "url": "stratum+ssl://ap.luckpool.net:3958",
+      "user": "REpxm9bCLMiHRNVPA9unPBWixie7uHFA5C",
+      "pass": "x",
+      "name": "ap",
+      "disabled": false
+    },
+    {
+      "url": "stratum+ssl://pool.verus.io:19999",
+      "user": "REpxm9bCLMiHRNVPA9unPBWixie7uHFA5C",
+      "pass": "x",
+      "name": "verus",
+      "disabled": false
+    }
+  ],
+  "cpu": 1,
+  "threads": 1,
+  "cpu-priority": 2,
+  "max-cpu-temp": 0,
+  "max-gpu-temp": 0,
+  "temp-resume-margin": 10,
+  "mode": null,
+  "devices": null,
+  "opencl-platform": "nvidia",
+  "api-bind": "0",
+  "api-allow": "127.0.0.1",
+  "retries": -1,
+  "retry-pause": 30,
+  "timeout": 300,
+  "time-limit": 0,
+  "shares-limit": 0,
+  "submit-stale": false,
+  "no-extranonce": false,
+  "no-stratum": false,
+  "clean-on-prevhash": false,
+  "ping": false,
+  "keep-alive": false,
+  "quiet": false,
+  "debug": false,
+  "protocol-dump": false,
+  "background": false
+}
