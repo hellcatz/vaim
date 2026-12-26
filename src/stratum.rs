@@ -332,11 +332,13 @@ const DIFF_NUMERATOR: f64 = 0x0f0f0f as f64;
 const DIFF_REF_SIZE: i32 = 0x1b;
 
 /// Difficulty from a compact target. The high byte is the size and the low
-/// three bytes are the significand. Zero when the significand is empty.
+/// 23 bits are the significand. Returns zero for invalid, negative, empty,
+/// or out-of-range compact targets.
 pub fn compact_difficulty(nbits: u32) -> f64 {
-    let size = (nbits >> 24) as i32;
-    let significand = (nbits & 0x00ff_ffff) as f64;
-    if significand == 0.0 || size <= 0 {
+    let size = ((nbits >> 24) & 0xff) as i32;
+    let negative = nbits & 0x0080_0000 != 0;
+    let significand = (nbits & 0x007f_ffff) as f64;
+    if negative || significand == 0.0 || size <= 0 || size > 32 {
         return 0.0;
     }
     let value = DIFF_NUMERATOR / significand * 256f64.powi(DIFF_REF_SIZE - size);
@@ -1308,4 +1310,25 @@ fn dns_label_ok(label: &str) -> bool {
     bytes
         .iter()
         .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_difficulty_rejects_invalid_nbits() {
+        // Zero size or zero significand
+        assert_eq!(compact_difficulty(0), 0.0);
+        assert_eq!(compact_difficulty(0x1d00_0000), 0.0);
+
+        // Negative compact target (sign bit 0x0080_0000 set)
+        assert_eq!(compact_difficulty(0x1d80_ffff), 0.0);
+
+        // Size past 32 bytes
+        assert_eq!(compact_difficulty(0x2100_ffff), 0.0);
+
+        // Valid standard compact target (diff 1 reference)
+        assert!(compact_difficulty(0x1d00_ffff) > 0.0);
+    }
 }
