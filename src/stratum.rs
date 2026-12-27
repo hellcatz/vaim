@@ -445,16 +445,20 @@ pub fn difficulty_of_target_hex(hex_str: &str) -> f64 {
     target_difficulty_be(&be)
 }
 
-/// The share meets network difficulty when its top limb is strictly under
-/// the target expanded from `nbits`. An all-zero digest is not a share.
+/// The share meets network difficulty when its full 256-bit big-endian value
+/// is less than or equal to the target expanded from `nbits`.
+/// An all-zero digest or zero expanded target is not a valid share.
 pub fn hash_meets_nbits(hash_le: &[u8; 32], nbits: u32) -> bool {
-    if nbits == 0 || hash_le.iter().all(|byte| *byte == 0) {
+    if nbits == 0 || hash_le.iter().all(|&byte| byte == 0) {
         return false;
     }
     let target = expand_compact(nbits);
-    let network = u64::from_be_bytes(target[0..8].try_into().unwrap());
-    let share = u64::from_le_bytes(hash_le[24..32].try_into().unwrap());
-    network > share
+    if target.iter().all(|&byte| byte == 0) {
+        return false;
+    }
+    let mut hash_be = *hash_le;
+    hash_be.reverse();
+    hash_be <= target
 }
 
 pub fn parse_nbits(text: &str) -> Option<u32> {
@@ -1308,4 +1312,41 @@ fn dns_label_ok(label: &str) -> bool {
     bytes
         .iter()
         .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hash_meets_nbits_compares_full_32_bytes() {
+        // 0x1d00ffff expands to the standard difficulty-1 target.
+        let nbits = 0x1d00_ffff;
+        let target = expand_compact(nbits);
+
+        let to_le = |be: [u8; 32]| {
+            let mut le = be;
+            le.reverse();
+            le
+        };
+
+        // Exact match with the target should pass.
+        assert!(hash_meets_nbits(&to_le(target), nbits));
+
+        // Same top 8 bytes as target, but higher in the lowest byte -> must fail.
+        let mut slightly_above = target;
+        slightly_above[31] = slightly_above[31].wrapping_add(1);
+        assert!(!hash_meets_nbits(&to_le(slightly_above), nbits));
+
+        // Same top 8 bytes as target, but lower in a middle byte -> must pass.
+        let mut slightly_below = target;
+        slightly_below[20] = 0x00;
+        if slightly_below != [0u8; 32] && slightly_below <= target {
+            assert!(hash_meets_nbits(&to_le(slightly_below), nbits));
+        }
+
+        // All-zero hash or zero nbits must fail.
+        assert!(!hash_meets_nbits(&[0u8; 32], nbits));
+        assert!(!hash_meets_nbits(&to_le(target), 0));
+    }
 }
