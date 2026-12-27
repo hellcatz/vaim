@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 hellcatz
-//! ccminer text control socket.
+//! vaim text control socket.
 //!
 //! One command per connection. The reply is `key=value` records and a trailing
 //! NUL. An unknown command closes with no body. There is no password. The
 //! socket is off unless a bind names an address. A non-loopback address needs
-//! an allow list. An empty allow list accepts every peer that can connect.
-//! `127.0.0.1` on the list allows any local user. `W:` and a bare address may
-//! quit, seturl, switchpool, pause, and resume.
-//! `R:` may read. A peer that is not on the list gets no reply. A taken port
-//! stays down.
+//! an allow list. An empty allow list accepts every peer that can connect and
+//! does not change the miner. `W:` and a bare address may quit, seturl,
+//! switchpool, pause, and resume. `R:` may read. A peer that is not on the
+//! list gets no reply. A taken port stays down.
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
@@ -156,7 +155,8 @@ fn allow_error(value: &str) -> String {
     )
 }
 
-/// An empty list accepts every peer. A list accepts only the named IPv4 hosts.
+/// An empty list accepts every peer that reached this socket. A list accepts
+/// only the named IPv4 hosts.
 pub fn connection_allowed(peer: IpAddr, allow: &[WriteAllow]) -> bool {
     if allow.is_empty() {
         return true;
@@ -167,10 +167,11 @@ pub fn connection_allowed(peer: IpAddr, allow: &[WriteAllow]) -> bool {
     }
 }
 
-/// An empty list may change the miner. On a list, only `W:` and a bare address may.
+/// An empty list is read-only. On a list, only `W:` and a bare address may
+/// change the miner.
 pub fn writes_allowed(peer: IpAddr, allow: &[WriteAllow]) -> bool {
     if allow.is_empty() {
-        return true;
+        return false;
     }
     match peer {
         IpAddr::V4(ip) => allow.iter().any(|entry| entry.write && entry.matches(ip)),
@@ -229,7 +230,7 @@ fn handle_client(mut stream: TcpStream, shared: &Shared, allow: &[WriteAllow]) {
             }
             writes_allowed(addr.ip(), allow)
         }
-        Err(_) if allow.is_empty() => true,
+        Err(_) if allow.is_empty() => false,
         Err(_) => return,
     };
     let Some(line) = read_command(&mut stream) else {
@@ -337,8 +338,8 @@ fn summary_text(snap: &Snapshot) -> String {
         snap.solvers.len(),
         khs_text(snap.total_mhs_now),
         accmn_text(accepted, snap.uptime),
-        diff_text(diff),
-        diff_text(best),
+        stratum::diff_text(diff),
+        stratum::diff_text(best),
         snap.uptime,
         snap.time,
     )
@@ -383,8 +384,8 @@ fn pool_text(snap: &Snapshot, param: &str) -> String {
         pool.stale,
         pool.height,
         pool.job_id,
-        diff_text(pool.share_diff),
-        diff_text(pool.best),
+        stratum::diff_text(pool.share_diff),
+        stratum::diff_text(pool.best),
         pool.wait_secs,
     )
 }
@@ -518,10 +519,6 @@ fn pool_label(name: &str, url: &str) -> String {
     } else {
         cleaned
     }
-}
-
-fn diff_text(value: f64) -> String {
-    stratum::diff_text(value)
 }
 
 fn extranonce_fields(stored: &str) -> (usize, String) {

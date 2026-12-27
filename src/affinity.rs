@@ -42,9 +42,11 @@ pub struct CoreCluster {
     pub part: u32,
 }
 
-/// Cortex-A53. Only a hint when a cluster could not be measured.
-pub fn in_order_part(part: u32) -> bool {
-    part == 0xd03
+impl Core {
+    /// ARM `CPU part`, or 0 when the platform has none.
+    pub fn part(self) -> u32 {
+        self.part
+    }
 }
 
 /// What to log when the worker count meets or passes the allowed cores.
@@ -446,29 +448,9 @@ fn core(id: usize, capacity: u64, max_khz: u64, part: u32, phys: usize) -> Core 
     }
 }
 
-/// `VAIM_CPU_SYSFS` replaces `/sys/devices/system/cpu` so a test can supply
-/// an SMT layout. An unset or empty value reads the real sysfs. The process
-/// affinity mask is skipped while the override is set, and the online file
-/// in that directory is the allowed set.
-#[cfg(target_os = "linux")]
-fn cpu_sysfs_override() -> Option<String> {
-    let value = std::env::var("VAIM_CPU_SYSFS").ok()?;
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
-}
-
 #[cfg(target_os = "linux")]
 fn cpu_fs(suffix: &str) -> String {
-    let root = cpu_sysfs_override().unwrap_or_else(|| "/sys/devices/system/cpu".to_string());
-    if suffix.is_empty() {
-        root
-    } else {
-        format!("{root}/{suffix}")
-    }
+    format!("/sys/devices/system/cpu/{suffix}")
 }
 
 fn detect_cores() -> Vec<Core> {
@@ -488,13 +470,9 @@ fn detect_cores() -> Vec<Core> {
 
 #[cfg(target_os = "linux")]
 fn linux_cores() -> Vec<Core> {
-    let ids = if cpu_sysfs_override().is_some() {
-        parse_cpu_list(&read_text(&cpu_fs("online")))
-    } else {
-        match linux_allowed() {
-            Ok(ids) if !ids.is_empty() => ids,
-            _ => parse_cpu_list(&read_text(&cpu_fs("online"))),
-        }
+    let ids = match linux_allowed() {
+        Ok(ids) if !ids.is_empty() => ids,
+        _ => parse_cpu_list(&read_text(&cpu_fs("online"))),
     };
     let ids = if ids.is_empty() {
         let count = std::thread::available_parallelism()

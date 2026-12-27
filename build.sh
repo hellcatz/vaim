@@ -25,7 +25,6 @@
 # compiler then emits 512-bit ops into the 128-bit hash, and on CPUs that
 # downclock for those ops the rate falls. --avx, --no-avx, --bmi2, --no-bmi2,
 # --avx512, --no-avx512, --lanes, and --no-lanes override that detection.
-# VAIM_CPUINFO can name a fixture file instead of /proc/cpuinfo.
 # An x86_64 release is x86-64-v3 and does not follow the build machine. That
 # is the Linux host build with --glibc, and every Windows build. Optimized
 # objects use -march=x86-64-v3 (zig -mcpu=x86_64_v3) with AVX-512 off. The
@@ -53,7 +52,7 @@
 # set the number. Windows archive names do not include it.
 # --glibc [VERSION] links the Linux targets for an older glibc. VERSION
 # defaults to 2.23. The oldest accepted version is 2.17. That path uses
-# cargo-zigbuild and upstream zig 0.17.1 (https://ziglang.org/download/).
+# cargo-zigbuild and zig 0.14.1 or newer. Ubuntu 26's zig package qualifies.
 # Without --glibc the link is unchanged.
 # Each release binary is stripped before it is copied or packed. The host
 # tool is strip. A cross aarch64 build uses aarch64-linux-gnu-strip, or
@@ -64,7 +63,6 @@
 
 # Binary package names may differ. The two GCC runtime DLLs still match when
 # their binary version, source package, and source version are the same.
-# --mingw-pin-check runs only this compare so a test does not fetch or compile.
 mingw_gcc_pins_match() {
     local std_pkg=$1
     local std_ver=$2
@@ -79,13 +77,6 @@ mingw_gcc_pins_match() {
         return 1
     fi
 }
-
-if [[ ${1:-} == --mingw-pin-check ]]; then
-    shift
-    set -u
-    mingw_gcc_pins_match "$@"
-    exit $?
-fi
 
 # The notice names one binary package and version for the two GCC runtime
 # DLLs. An apt upgrade has to update that sentence, and the Launchpad lines
@@ -159,17 +150,6 @@ mingw_notice_matches() {
     mingw_notice_urls_match "$notices" "$found_ver"
 }
 
-if [[ ${1:-} == --mingw-notice-check ]]; then
-    if [[ $# -ne 4 ]]; then
-        echo "Usage: ./build.sh --mingw-notice-check NOTICES PKG VER" >&2
-        exit 1
-    fi
-    shift
-    set -u
-    mingw_notice_matches "$@"
-    exit $?
-fi
-
 # True when dotted version $1 is strictly newer than dotted version $2.
 glibc_version_gt() {
     local a=$1
@@ -222,7 +202,7 @@ zig_tools_message() {
     local have_zigbuild=$2
     local missing=0
     if [[ $have_zig -eq 0 ]]; then
-        echo "zig is not on PATH. Install upstream zig 0.17.1 from https://ziglang.org/download/ and put zig on PATH." >&2
+        echo "zig is not on PATH. Install zig 0.14.1 or newer and put zig on PATH." >&2
         missing=1
     fi
     if [[ $have_zigbuild -eq 0 ]]; then
@@ -244,20 +224,27 @@ require_zig_tools() {
     fi
     zig_tools_message "$have_zig" "$have_zigbuild" || return 1
     got=$(zig version) || {
-        echo "zig version failed. Install upstream zig 0.17.1 from https://ziglang.org/download/ and put zig on PATH." >&2
+        echo "zig version failed. Install zig 0.14.1 or newer and put zig on PATH." >&2
         return 1
     }
     got=${got//$'\r'/}
     zig_version_ok "$got"
 }
 
-# --glibc is tested with the upstream 0.17.1 release, not a later zig.
+# --glibc accepts zig 0.14.1 and any newer release. Ubuntu 26 ships 0.14.1.
 zig_version_ok() {
     local got=$1
-    if [[ $got != 0.17.1 ]]; then
-        echo "zig ${got} is not upstream zig 0.17.1. Install zig 0.17.1 from https://ziglang.org/download/ and put zig on PATH." >&2
-        return 1
+    local major minor patch
+    if [[ $got =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+        major=${BASH_REMATCH[1]}
+        minor=${BASH_REMATCH[2]}
+        patch=${BASH_REMATCH[3]}
+        if (( 10#$major > 0 || (10#$major == 0 && 10#$minor > 14) || (10#$major == 0 && 10#$minor == 14 && 10#$patch >= 1) )); then
+            return 0
+        fi
     fi
+    echo "zig ${got} is older than 0.14.1. Install zig 0.14.1 or newer and put zig on PATH." >&2
+    return 1
 }
 
 # A strong undefined symbol has *UND* and no w or W in the flags before it.
@@ -536,147 +523,233 @@ vaim_glibc_for_target() {
     esac
 }
 
-if [[ ${1:-} == --glibc-cc-wrapper ]]; then
-    shift
-    set -eu
-    write_zig_cc_wrapper "$1" "$2" "$3"
-    exit 0
-fi
-
-if [[ ${1:-} == --glibc-tools-check ]]; then
-    shift
-    set -u
-    zig_tools_message "$@"
-    exit $?
-fi
-
-if [[ ${1:-} == --glibc-symbol-check ]]; then
-    shift
-    set -u
-    glibc_symbol_text_ok "$1" "$2"
-    exit $?
-fi
-
-if [[ ${1:-} == --glibc-file-check ]]; then
-    shift
-    set -u
-    check_glibc_file "$1" "$2"
-    exit $?
-fi
-
-if [[ ${1:-} == --glibc-tag ]]; then
-    shift
-    set -u
-    ver=$(glibc_max_version_from_text)
-    if [[ -z $ver ]]; then
-        echo "No strong GLIBC version." >&2
-        exit 1
-    fi
-    printf 'glibc%s\n' "$ver"
-    exit 0
-fi
-
-if [[ ${1:-} == --glibc-archive-name ]]; then
-    shift
-    set -u
-    if [[ $# -ne 2 || -z ${1:-} || -z ${2:-} ]]; then
-        echo "Usage: ./build.sh --glibc-archive-name VERSION TRIPLE" >&2
-        exit 1
-    fi
-    ver=$(glibc_max_version_from_text)
-    if [[ -z $ver ]]; then
-        echo "No strong GLIBC version." >&2
-        exit 1
-    fi
-    linux_archive_basename "$1" "$2" "$ver"
-    exit 0
-fi
-
-if [[ ${1:-} == --windows-archive-name ]]; then
-    shift
-    set -u
-    if [[ $# -ne 1 || -z ${1:-} ]]; then
-        echo "Usage: ./build.sh --windows-archive-name VERSION" >&2
-        exit 1
-    fi
-    windows_archive_basename "$1"
-    exit 0
-fi
-
-if [[ ${1:-} == --glibc-objdump-tool ]]; then
-    shift
-    set -u
-    if [[ $# -ne 1 || -z ${1:-} ]]; then
-        echo "Usage: ./build.sh --glibc-objdump-tool TRIPLE" >&2
-        exit 1
-    fi
-    glibc_objdump_tool "$1"
-    exit $?
-fi
-
-if [[ ${1:-} == --glibc-archive-files ]]; then
-    shift
-    set -euo pipefail
-    if [[ $# -lt 3 || -z ${1:-} || -z ${2:-} ]]; then
-        echo "Usage: ./build.sh --glibc-archive-files VERSION TRIPLE FILE..." >&2
-        exit 1
-    fi
-    version=$1
-    triple=$2
-    shift 2
-    # The hook stays unlabeled. Packing passes the CPU level itself.
-    glibc_archive_basename_for_files "$version" "$triple" "" "$@"
-    exit 0
-fi
-
-if [[ ${1:-} == --glibc-zig-version ]]; then
-    shift
-    set -u
-    zig_version_ok "$1"
-    exit $?
-fi
-
 # One line, no banner. The short name is the Targets: word (host, aarch64,
 # windows), not a guess from the triple: an aarch64 machine is still "host".
 announce_build() {
     printf 'Building %s (%s)\n' "$1" "$2"
 }
 
-if [[ ${1:-} == --build-line ]]; then
-    shift
-    if [[ $# -ne 2 || -z $1 || -z $2 ]]; then
-        echo "Usage: ./build.sh --build-line NAME TRIPLE" >&2
-        exit 1
+# The same clang search build.rs uses. Newest versioned name, then clang.
+find_clang() {
+    local name
+    for name in clang-21 clang-20 clang-19 clang-18 clang-17 clang-16 \
+        clang-15 clang-14 clang-13 clang-12 clang-11 clang; do
+        if command -v "$name" >/dev/null 2>&1; then
+            command -v "$name"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# One assignment from .cargo/config.toml. Cargo injects [env] into the
+# build script, not into this shell, so the preview reads the file.
+config_toml_value() {
+    local section=$1
+    local key=$2
+    awk -v section="$section" -v key="$key" '
+        /^\[/ {
+            ins = ($0 == "[" section "]")
+            next
+        }
+        ins && $1 == key && $2 == "=" {
+            val = $3
+            gsub(/^"/, "", val)
+            gsub(/"$/, "", val)
+            print val
+            exit
+        }
+    ' .cargo/config.toml
+}
+
+# First CC or CXX name the cc crate would read for this target.
+# A hyphenated name is a real environment variable, so printenv is used.
+# A blank value is not a compiler, and the cc crate does not look further.
+shell_tool() {
+    local prefix=$1
+    local target=$2
+    local host=$3
+    local target_u kind name value
+    target_u=${target//[-.]/_}
+    kind=HOST
+    if [[ -n $host && $host != "$target" ]]; then
+        kind=TARGET
     fi
-    announce_build "$1" "$2"
-    exit 0
-fi
+    local names=(
+        "${prefix}_${target}"
+        "${prefix}_${target_u}"
+        "${kind}_${prefix}"
+        "$prefix"
+    )
+    for name in "${names[@]}"; do
+        if value=$(printenv "$name"); then
+            value=${value#"${value%%[![:space:]]*}"}
+            value=${value%"${value##*[![:space:]]}"}
+            if [[ -z $value ]]; then
+                return 1
+            fi
+            printf '%s\n' "$value"
+            return 0
+        fi
+    done
+    return 1
+}
 
-build_lines_only=0
-if [[ ${1:-} == --build-lines ]]; then
-    build_lines_only=1
-    shift
-fi
-
-plan_only=0
-if [[ ${1:-} == --glibc-plan ]]; then
-    plan_only=1
-    shift
-fi
-
-cargo_env_only=0
-cargo_env_triple=""
-if [[ ${1:-} == --glibc-cargo-env ]]; then
-    if [[ -z ${2:-} ]]; then
-        echo "Usage: ./build.sh --glibc-cargo-env TRIPLE" >&2
-        exit 1
+tool_version() {
+    local bin=$1
+    local line=""
+    if [[ $bin == zig ]]; then
+        line=$(zig version 2>/dev/null) || line=""
+    else
+        line=$("$bin" --version 2>/dev/null) || line=""
     fi
-    cargo_env_only=1
-    cargo_env_triple=$2
-    shift 2
-fi
+    printf '%s' "${line%%$'\n'*}"
+}
 
-# --clear-release-archives removes stale release archives so a test does not compile.
+describe_tool() {
+    local bin=$1
+    local ver
+    if [[ -z $bin ]]; then
+        printf 'missing'
+        return 0
+    fi
+    if [[ $bin != zig ]] && ! command -v "$bin" >/dev/null 2>&1 && [[ ! -x $bin ]]; then
+        printf '%s (missing)' "$bin"
+        return 0
+    fi
+    ver=$(tool_version "$bin")
+    if [[ -n $ver ]]; then
+        printf '%s (%s)' "$bin" "$ver"
+    else
+        printf '%s' "$bin"
+    fi
+}
+
+# Linux hash objects. zig (--glibc) stays on zig. A shell CC or CXX wins
+# for that language. AArch64 may name the compiler with VAIM_AARCH64_CLANG.
+resolve_linux_compilers() {
+    local target=$1
+    local host=$2
+    linux_cc=""
+    linux_cxx=""
+    if [[ -n ${glibc_version:-} ]]; then
+        linux_cc=zig
+        linux_cxx=zig
+        return 0
+    fi
+    local cc_shell="" cxx_shell="" fallback=""
+    cc_shell=$(shell_tool CC "$target" "$host" || true)
+    cxx_shell=$(shell_tool CXX "$target" "$host" || true)
+    if [[ -z $cc_shell || -z $cxx_shell ]]; then
+        if [[ $target == aarch64-* && -n ${VAIM_AARCH64_CLANG:-} ]]; then
+            if [[ ! -f $VAIM_AARCH64_CLANG ]]; then
+                echo "VAIM_AARCH64_CLANG=${VAIM_AARCH64_CLANG} is not a file" >&2
+                return 1
+            fi
+            fallback=$VAIM_AARCH64_CLANG
+        else
+            fallback=$(find_clang || true)
+        fi
+    fi
+    linux_cc=${cc_shell:-$fallback}
+    linux_cxx=${cxx_shell:-$fallback}
+    if [[ -z $linux_cc || -z $linux_cxx ]]; then
+        echo "Linux hash objects need clang 11 or newer on PATH (clang-21 down to clang-11, or clang). Install clang (sudo apt install clang)." >&2
+        return 1
+    fi
+}
+
+resolve_windows_compilers() {
+    local host=$1
+    local target=x86_64-pc-windows-gnu
+    win_cc=$(shell_tool CC "$target" "$host" || true)
+    win_cxx=$(shell_tool CXX "$target" "$host" || true)
+    if [[ -z $win_cc ]]; then
+        win_cc=$(config_toml_value env CC_x86_64_pc_windows_gnu)
+    fi
+    if [[ -z $win_cxx ]]; then
+        win_cxx=$(config_toml_value env CXX_x86_64_pc_windows_gnu)
+    fi
+}
+
+target_linker() {
+    local target=$1
+    local key value from_file
+    key=CARGO_TARGET_${target//[-.]/_}
+    key=${key^^}_LINKER
+    value=$(printenv "$key" || true)
+    value=${value#"${value%%[![:space:]]*}"}
+    value=${value%"${value##*[![:space:]]}"}
+    if [[ -n $value ]]; then
+        printf '%s\n' "$value"
+        return 0
+    fi
+    if [[ -n ${RUSTC_LINKER:-} ]]; then
+        printf '%s\n' "$RUSTC_LINKER"
+        return 0
+    fi
+    from_file=$(config_toml_value "target.${target}" linker)
+    if [[ -n $from_file ]]; then
+        printf '%s\n' "$from_file"
+        return 0
+    fi
+    printf 'cc\n'
+}
+
+format_compile() {
+    local cc=$1
+    local cxx=$2
+    local left right
+    left=$(describe_tool "$cc")
+    right=$(describe_tool "$cxx")
+    if [[ $cc == "$cxx" ]]; then
+        printf '%s' "$left"
+    else
+        printf 'c %s, c++ %s' "$left" "$right"
+    fi
+}
+
+# One line per target this run will build. The cargo warning printed
+# while compiling is the check that the same compiler was used.
+print_toolchain_line() {
+    local label=$1
+    local target=$2
+    local host=$3
+    local kind=native
+    local compile link
+    if [[ -n $host && $host != "$target" ]]; then
+        kind=cross
+    fi
+    if [[ $target == x86_64-pc-windows-gnu ]]; then
+        resolve_windows_compilers "$host" || return 1
+        compile=$(format_compile "$win_cc" "$win_cxx")
+    else
+        resolve_linux_compilers "$target" "$host" || return 1
+        compile=$(format_compile "$linux_cc" "$linux_cxx")
+    fi
+    link=$(describe_tool "$(target_linker "$target")")
+    printf 'Toolchain %s: %s %s, compile %s, link %s\n' \
+        "$label" "$kind" "$target" "$compile" "$link"
+    if [[ $compile == *"(missing)"* || $compile == missing || $link == *"(missing)"* ]]; then
+        if [[ $target == x86_64-pc-windows-gnu ]]; then
+            echo "MinGW C++ compiler is missing: ${win_cxx:-${win_cc:-x86_64-w64-mingw32-g++-posix}}" >&2
+            echo "Install the POSIX thread build of the x86_64 MinGW cross compiler." >&2
+        fi
+        return 1
+    fi
+}
+
+print_build_toolchains() {
+    local host=$1
+    print_toolchain_line host "$host" "$host" || return 1
+    if [[ $build_windows -eq 1 ]]; then
+        print_toolchain_line windows x86_64-pc-windows-gnu "$host" || return 1
+    fi
+    if [[ $build_aarch64 -eq 1 ]]; then
+        print_toolchain_line aarch64 aarch64-unknown-linux-gnu "$host" || return 1
+    fi
+}
+
 clear_stale_release_archives() {
     local dist_dir=$1
     local stale
@@ -690,23 +763,12 @@ clear_stale_release_archives() {
     done
 }
 
-if [[ ${1:-} == --clear-release-archives ]]; then
-    shift
-    set -u
-    if [[ $# -ne 1 || -z ${1:-} ]]; then
-        echo "Usage: ./build.sh --clear-release-archives DIST" >&2
-        exit 1
-    fi
-    clear_stale_release_archives "$1"
-    exit $?
-fi
-
 set -euo pipefail
 cd "$(dirname "$0")"
 
 usage() {
     echo "Usage: ./build.sh [--opencl] [--avx | --no-avx] [--bmi2 | --no-bmi2] [--avx512 | --no-avx512] [--lanes | --no-lanes] [--aarch64] [--windows] [--glibc [VERSION]]" >&2
-    echo "--glibc needs upstream zig 0.17.1 from https://ziglang.org/download/ and cargo-zigbuild." >&2
+    echo "--glibc needs zig 0.14.1 or newer and cargo-zigbuild." >&2
 }
 
 build_aarch64=0
@@ -807,27 +869,6 @@ if [[ $force_no_avx -eq 1 && $force_lanes -eq 1 ]]; then
     reject_flags "--no-avx and --lanes cannot be used together."
 fi
 
-if [[ $plan_only -eq 1 ]]; then
-    if [[ -n ${glibc_version:-} ]]; then
-        echo "glibc=$glibc_version"
-    else
-        echo "glibc="
-    fi
-    echo "aarch64=$build_aarch64"
-    echo "windows=$build_windows"
-    if [[ ${#cargo_features[@]} -eq 0 ]]; then
-        echo "opencl=0"
-    else
-        echo "opencl=1"
-    fi
-    exit 0
-fi
-
-if [[ $cargo_env_only -eq 1 ]]; then
-    printf 'VAIM_GLIBC=%s\n' "$(vaim_glibc_for_target "$cargo_env_triple")"
-    exit 0
-fi
-
 # Read the whole rustc report. An early awk exit SIGPIPEs rustc, and pipefail
 # would then abort the script.
 read_host_triple() {
@@ -839,18 +880,6 @@ read_host_triple() {
     fi
     printf '%s\n' "$triple"
 }
-
-if [[ $build_lines_only -eq 1 ]]; then
-    host=$(read_host_triple) || exit 1
-    announce_build host "$host"
-    if [[ $build_windows -eq 1 ]]; then
-        announce_build windows x86_64-pc-windows-gnu
-    fi
-    if [[ $build_aarch64 -eq 1 ]]; then
-        announce_build aarch64 aarch64-unknown-linux-gnu
-    fi
-    exit 0
-fi
 
 # A -v3 archive is always x86-64-v3. Windows is a release archive even
 # without --glibc. A local x86_64 build without --glibc and without
@@ -907,13 +936,9 @@ read_cpu_flags() {
 }
 
 load_cpuinfo() {
-    local file=${VAIM_CPUINFO:-/proc/cpuinfo}
+    local file=/proc/cpuinfo
     cpuinfo_state=missing
     flag_words=""
-    if [[ -n ${VAIM_CPUINFO:-} && ! -r $file ]]; then
-        echo "VAIM_CPUINFO is not readable: $file" >&2
-        exit 1
-    fi
     if [[ ! -r $file ]]; then
         return 0
     fi
@@ -1627,6 +1652,8 @@ if [[ $build_aarch64 -eq 1 && $host == aarch64-unknown-linux-gnu ]]; then
     echo "The host build and the aarch64 build would write the same archive." >&2
     exit 1
 fi
+
+print_build_toolchains "$host" || exit 1
 
 if [[ -n ${glibc_version:-} ]]; then
     host_bin="target/$host/release/vaim"

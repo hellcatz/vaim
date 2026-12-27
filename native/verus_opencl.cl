@@ -1,15 +1,15 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 hellcatz
-// Full VerusHash for one nonce. The work-group copies the pristine key and
-// the AES tables into local memory once. Each work-item then copies that key
-// into its own scratch, because the rounds write it, writes its counter, runs
-// the 32 carryless-multiply rounds, then the keyed Haraka. Every round mixes
-// all four lanes into the accumulator.
 //
-// The round selector picks one of eight bodies. A warp that mixes those
-// bodies runs them one after another. In a group of 32-wide chunks, chunk N
-// runs only case N, so the eight bodies stay on eight different warps. That
-// warp also runs the version-2.3 mix and publishes the accumulator once.
+// Derived from the VerusHash 2.3 case walk in VerusCoin verus_clhash.cpp.
+// The original file remains under native/crypto/ and keeps its own
+// copyright notice.
+//
+// Shared VerusHash bodies for the three OpenCL kernels.
+// opencl_single: one work-item, one nonce, full key in global scratch.
+// opencl_lanes: the work-group bins each round by case so a warp runs one body.
+// opencl_sparse: one work-item, pristine key stays in global memory, and a
+// per-thread dirty bitset selects the written lanes in that nonce's scratch.
 //
 // A lane is a little-endian 16-byte value, matching the CPU __m128i layout.
 // The share test keeps the top 64 bits of the keyed Haraka.
@@ -54,42 +54,44 @@ inline void store_lane(__global uint* keys, uint index, ulong2 value) {
     vstore4(as_uint4(value), index, keys);
 }
 
-// 64x64 carryless product. Sixteen steps of 4 bits, every lane on the same
-// shifts. A per-lane set-bit walk makes a warp wait on its fullest thread
-// and was slower on the RTX 4070. A uint mask zero-extends, so the select
-// is a 64-bit negation.
+// 32-bit product as a 64-bit value. mul plus mul_hi is the 0.1.100 schedule:
+// 80 registers and about 30.3 MH/s on the RTX 4070. A noinline mul.wide.u32
+// drops Ada to 5 blocks. Inline PTX mul.wide.u32 stays at 80 registers and
+// runs a slower body.
+inline ulong mul32_wide(uint a, uint b) {
+    return (ulong)(a * b) | ((ulong)mul_hi(a, b) << 32);
+}
+
+// 32x32 carryless product. Bits of one plane sit four apart, so an integer
+// multiply cannot carry into the next plane. The four bit planes are below.
+inline ulong clmul32(uint a, uint b) {
+    uint a0 = a & 0x11111111u;
+    uint a1 = a & 0x22222222u;
+    uint a2 = a & 0x44444444u;
+    uint a3 = a & 0x88888888u;
+    uint b0 = b & 0x11111111u;
+    uint b1 = b & 0x22222222u;
+    uint b2 = b & 0x44444444u;
+    uint b3 = b & 0x88888888u;
+    ulong p0 = mul32_wide(a0, b0) ^ mul32_wide(a1, b3) ^ mul32_wide(a2, b2) ^ mul32_wide(a3, b1);
+    ulong p1 = mul32_wide(a0, b1) ^ mul32_wide(a1, b0) ^ mul32_wide(a2, b3) ^ mul32_wide(a3, b2);
+    ulong p2 = mul32_wide(a0, b2) ^ mul32_wide(a1, b1) ^ mul32_wide(a2, b0) ^ mul32_wide(a3, b3);
+    ulong p3 = mul32_wide(a0, b3) ^ mul32_wide(a1, b2) ^ mul32_wide(a2, b1) ^ mul32_wide(a3, b0);
+    return (p0 & 0x1111111111111111ul) | (p1 & 0x2222222222222222ul) | (p2 & 0x4444444444444444ul) |
+           (p3 & 0x8888888888888888ul);
+}
+
+// 64x64 carryless product. Three 32-bit products, combined like Karatsuba.
+// A per-lane set-bit walk makes a warp wait on its fullest thread.
 inline ulong2 clmul64(ulong x, ulong y) {
-    ulong lo = 0ul;
-    ulong hi = 0ul;
-    ulong ylo = y;
-    ulong yhi = 0ul;
-    // Leave this rolled. On sm_61, unrolling it speeds a lone call and slows the full hash.
-#pragma unroll 1
-    for (uint step = 0u; step < 16u; step++) {
-        uint nib = (uint)(x & 15ul);
-        ulong m0 = 0ul - (ulong)(nib & 1u);
-        ulong m1 = 0ul - (ulong)((nib >> 1) & 1u);
-        ulong m2 = 0ul - (ulong)((nib >> 2) & 1u);
-        ulong m3 = 0ul - (ulong)((nib >> 3) & 1u);
-        lo ^= ylo & m0;
-        hi ^= yhi & m0;
-        ulong s1lo = ylo << 1;
-        ulong s1hi = (yhi << 1) | (ylo >> 63);
-        lo ^= s1lo & m1;
-        hi ^= s1hi & m1;
-        ulong s2lo = ylo << 2;
-        ulong s2hi = (yhi << 2) | (ylo >> 62);
-        lo ^= s2lo & m2;
-        hi ^= s2hi & m2;
-        ulong s3lo = ylo << 3;
-        ulong s3hi = (yhi << 3) | (ylo >> 61);
-        lo ^= s3lo & m3;
-        hi ^= s3hi & m3;
-        yhi = (yhi << 4) | (ylo >> 60);
-        ylo <<= 4;
-        x >>= 4;
-    }
-    return (ulong2)(lo, hi);
+    uint x0 = (uint)x;
+    uint x1 = (uint)(x >> 32);
+    uint y0 = (uint)y;
+    uint y1 = (uint)(y >> 32);
+    ulong lo = clmul32(x0, y0);
+    ulong hi = clmul32(x1, y1);
+    ulong mid = clmul32(x0 ^ x1, y0 ^ y1) ^ lo ^ hi;
+    return (ulong2)(lo ^ (mid << 32), hi ^ (mid >> 32));
 }
 
 // The CLHash reduction constant 0x1b has only bits 0, 1, 3, and 4 set.
@@ -636,112 +638,5 @@ __attribute__((noinline)) void run_owner(__global const uint* block, __global ui
     acc_hi[owner] = acc.y;
 }
 
-// mode 0 records nonces whose top limb loses to the target.
-// mode 1 writes that limb. mode 2 writes the carryless-multiply intermediate.
-// Lists are sized for 256 threads, eight cases. The host asks for that group.
-__kernel void vaim_verus_hash(__global const uint* block, __global const uint* pristine, __global uint* scratch,
-                              __global const uint* T, uint counter_at, uint target_lo, uint target_hi,
-                              ulong start_nonce, uint count, uint mode, uint hit_cap, volatile __global uint* hits,
-                              __global ulong* limbs) {
-    __local uint local_t[1024];
-    __local uint local_k[KEY_WORDS];
-    __local ulong acc_lo[256];
-    __local ulong acc_hi[256];
-    volatile __local uint counts[8];
-    __local uint lists[8][256];
-    // Every work-item in the group copies, including items past the last nonce.
-    uint lid = (uint)get_local_id(0);
-    uint stride = (uint)get_local_size(0);
-    for (uint i = lid; i < 1024u; i += stride) {
-        local_t[i] = T[i];
-    }
-    for (uint i = lid; i < KEY_WORDS; i += stride) {
-        local_k[i] = pristine[i];
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if (counter_at > 44u) {
-        return;
-    }
-    size_t gid = get_global_id(0);
-    int active = gid < (size_t)count;
-    uint workers = (uint)get_local_size(0);
-    // A partial warp races on the shared case lists. Only a whole number of
-    // 32-wide warps, at most 256, takes the cooperative path.
-    int cooperative = (workers >> 5) != 0u && workers <= 256u && (workers % 32u) == 0u;
-    if (!cooperative) {
-        if (active) {
-            uint nonce = (uint)(start_nonce + (ulong)gid);
-            __global uint* mine = scratch + gid * (size_t)KEY_WORDS;
-            ulong value = hash_nonce(block, local_k, mine, local_t, counter_at, nonce, mode);
-            if (mode == 1u || mode == 2u) {
-                limbs[gid] = value;
-            } else {
-                ulong target = (ulong)target_lo | ((ulong)target_hi << 32);
-                record_hit(value, target, nonce, hit_cap, hits);
-            }
-        }
-        return;
-    }
-    uint nonce = 0u;
-    __global uint* mine = scratch;
-    if (active) {
-        nonce = (uint)(start_nonce + (ulong)gid);
-        mine = scratch + gid * (size_t)KEY_WORDS;
-        for (uint i = 0u; i < KEY_LANES; i++) {
-            vstore4(vload4(i, local_k), i, mine);
-        }
-        ulong2 acc = load_lane(mine, 513u);
-        acc_lo[lid] = acc.x;
-        acc_hi[lid] = acc.y;
-    }
-    barrier(CLK_GLOBAL_MEM_FENCE | CLK_LOCAL_MEM_FENCE);
-    uint nwarps = workers >> 5;
-    uint warp = lid >> 5;
-    uint lane = lid & 31u;
-    // The barrier keeps this loop from unrolling. Unrolling it copies every
-    // case body and spills.
-#pragma unroll 1
-    for (int round_i = 0; round_i < 32; round_i++) {
-        if (lid < 8u) {
-            counts[lid] = 0u;
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        ulong my_selector = 0ul;
-        if (active) {
-            my_selector = acc_lo[lid];
-            uint which = (uint)((my_selector & 0x1cul) >> 2);
-            uint slot = atomic_inc(&counts[which]);
-            lists[which][slot] = lid;
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        // which is the same on every lane of this warp, so the case body is too.
-        for (uint which = warp; which < 8u; which += nwarps) {
-            uint n = counts[which];
-            for (uint i = lane; i < n; i += 32u) {
-                uint owner = lists[which][i];
-                run_owner(block, scratch, local_t, acc_lo, acc_hi, counter_at, start_nonce, which, owner,
-                          round_i);
-            }
-        }
-        barrier(CLK_GLOBAL_MEM_FENCE | CLK_LOCAL_MEM_FENCE);
-    }
-    if (!active) {
-        return;
-    }
-    ulong2 acc = (ulong2)(acc_lo[lid], acc_hi[lid]);
-    ulong intermediate = reduce64(acc);
-    if (mode == 2u) {
-        limbs[gid] = intermediate;
-        return;
-    }
-    uint w[16];
-    fill_words(block, counter_at, nonce, w);
-    write_intermediate(w, intermediate);
-    ulong value = haraka_limb(mine, (uint)(intermediate & 511ul), w, local_t);
-    if (mode == 1u) {
-        limbs[gid] = value;
-        return;
-    }
-    ulong target = (ulong)target_lo | ((ulong)target_hi << 32);
-    record_hit(value, target, nonce, hit_cap, hits);
-}
+// The three kernels are opencl_single.cl, opencl_lanes.cl, and opencl_sparse.cl.
+// build.rs concatenates them into one program.

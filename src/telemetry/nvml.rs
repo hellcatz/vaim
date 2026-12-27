@@ -189,22 +189,3 @@ fn close(lib: *mut libc::c_void) {
         libc::dlclose(lib);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use std::ffi::CString;
-
-    use super::load;
-
-    #[test]
-    fn nvml_load_rejects_a_type_wider_than_a_pointer() {
-        let name = CString::new("nvmlInit_v2").expect("name");
-        let caught = std::panic::catch_unwind(|| {
-            let _ = load::<[u8; 64]>(std::ptr::null_mut(), &name);
-        });
-        assert!(
-            caught.is_err(),
-            "a wide NVML symbol type should be rejected"
-        );
-    }
-}

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 hellcatz
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 include!("src/cxx_includes.rs");
 
@@ -9,7 +9,6 @@ fn main() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let native = manifest.join("native");
     let crypto = native.join("crypto");
-    let shims = native.join("shims");
     if !crypto.join("verus_hash.cpp").is_file() {
         panic!("VerusHash sources are missing from {}", crypto.display());
     }
@@ -27,9 +26,14 @@ fn main() {
     // it too, so the sides stay together without compiling the OpenCL objects.
     emit_opencl_list_bytes(&out_dir, &native.join("opencl_hash.h"));
     if opencl {
-        embed_cl(
+        embed_cl_sources(
             &out_dir,
-            &native.join("verus_opencl.cl"),
+            &[
+                native.join("verus_opencl.cl"),
+                native.join("opencl_single.cl"),
+                native.join("opencl_lanes.cl"),
+                native.join("opencl_sparse.cl"),
+            ],
             "kVerusOpenCl",
             "verus_opencl_source.h",
         );
@@ -58,6 +62,13 @@ fn main() {
     if aes {
         own.define("ENABLE_VERUS_ISA", None);
         own.file("native/cpu_single.cpp");
+        // The folded 0x14/0x18 bodies stay in their own object. Compiling
+        // them next to single_clhash moves the A72 schedule.
+        if target_arch() == "aarch64" {
+            own.file("native/cpu_single_a53.cpp");
+            // The two-nonce A72 walk stays in its own object for the same reason.
+            own.file("native/cpu_single_a72.cpp");
+        }
         if lanes {
             own.file("native/cpu_lanes.cpp");
         }
@@ -67,9 +78,9 @@ fn main() {
         own.file("native/build_watch.cpp");
     }
     if aes {
-        simd_flags(&mut own, &native, &crypto, &shims, true, true);
+        simd_flags(&mut own, &native, &crypto, true, true);
     } else {
-        scalar_flags(&mut own, &native, &crypto, &shims, true, true);
+        scalar_flags(&mut own, &native, &crypto, true, true);
     }
     own.include(&out_dir);
     own.compile("vaim_abi");
@@ -79,16 +90,14 @@ fn main() {
     if aes {
         optimized.define("ENABLE_VERUS_ISA", None);
     }
-    optimized
-        .file(crypto.join("verus_hash.cpp"))
-        .file(crypto.join("uint256.cpp"));
+    optimized.file(crypto.join("verus_hash.cpp"));
     if aes {
         // cpu_stock.cpp includes the vendored clhash source. Do not also
         // compile that file, or the exported clhash symbols are defined twice.
         optimized.file(native.join("cpu_stock.cpp"));
-        simd_flags(&mut optimized, &native, &crypto, &shims, false, true);
+        simd_flags(&mut optimized, &native, &crypto, false, true);
     } else {
-        scalar_flags(&mut optimized, &native, &crypto, &shims, false, true);
+        scalar_flags(&mut optimized, &native, &crypto, false, true);
     }
     optimized.include(&out_dir);
     optimized.compile("vaim_hash");
@@ -99,24 +108,24 @@ fn main() {
         .std("c++14")
         .define("ENABLE_VERUS_ISA", None)
         .file(crypto.join("verus_clhash_portable.cpp"));
-    scalar_flags(&mut portable, &native, &crypto, &shims, false, true);
+    scalar_flags(&mut portable, &native, &crypto, false, true);
     portable.compile("vaim_hash_port");
 
     if aes {
         let mut haraka_fast = cc::Build::new();
         haraka_fast.file(native.join("haraka_fast.c"));
-        simd_flags(&mut haraka_fast, &native, &crypto, &shims, true, false);
+        simd_flags(&mut haraka_fast, &native, &crypto, true, false);
         haraka_fast.compile("vaim_haraka_fast");
 
         let mut haraka = cc::Build::new();
         haraka.file(crypto.join("haraka.c"));
-        simd_flags(&mut haraka, &native, &crypto, &shims, false, false);
+        simd_flags(&mut haraka, &native, &crypto, false, false);
         haraka.compile("vaim_haraka");
     }
 
     let mut haraka_port = cc::Build::new();
     haraka_port.file(crypto.join("haraka_portable.c"));
-    scalar_flags(&mut haraka_port, &native, &crypto, &shims, false, false);
+    scalar_flags(&mut haraka_port, &native, &crypto, false, false);
     haraka_port.compile("vaim_haraka_port");
 
     // Baseline object. Its constructor runs before any v3 static init.
@@ -143,6 +152,10 @@ fn main() {
     println!("cargo:rerun-if-changed=native/cpu_lanes.h");
     println!("cargo:rerun-if-changed=native/cpu_single.cpp");
     println!("cargo:rerun-if-changed=native/cpu_single.h");
+    println!("cargo:rerun-if-changed=native/cpu_single_a53.cpp");
+    println!("cargo:rerun-if-changed=native/cpu_single_a53.h");
+    println!("cargo:rerun-if-changed=native/cpu_single_a72.cpp");
+    println!("cargo:rerun-if-changed=native/cpu_single_a72.h");
     println!("cargo:rerun-if-changed=native/cpu_stock.cpp");
     println!("cargo:rerun-if-changed=native/cpu_stock.h");
     println!("cargo:rerun-if-changed=native/cpu_level.c");
@@ -154,13 +167,13 @@ fn main() {
         println!("cargo:rerun-if-changed=native/build_watch.h");
     }
     println!("cargo:rerun-if-changed=native/crypto");
-    println!("cargo:rerun-if-changed=native/shims");
     // Linux loads OpenCL with dlopen. Windows uses LoadLibrary and has no libdl.
     // A CPU-only build does not call dlopen, so it does not link libdl for that.
     if opencl && std::env::var("CARGO_CFG_TARGET_OS").ok().as_deref() == Some("linux") {
         println!("cargo:rustc-link-lib=dylib=dl");
     }
     install_third_party_notices(&manifest);
+    print_toolchain();
 }
 
 fn install_third_party_notices(manifest: &Path) {
@@ -263,27 +276,30 @@ fn write_lanes_header(out_dir: &Path, lanes: bool, aes: bool) {
     std::fs::write(&dest, header).unwrap_or_else(|err| panic!("writing {}: {err}", dest.display()));
 }
 
-fn embed_cl(out_dir: &Path, cl_path: &Path, symbol: &str, header_name: &str) {
-    let source = std::fs::read_to_string(cl_path)
-        .unwrap_or_else(|err| panic!("reading {}: {err}", cl_path.display()));
-    if source.contains(")ocl") {
-        panic!("OpenCL kernel contains the raw-string delimiter");
+fn embed_cl_sources(out_dir: &Path, cl_paths: &[PathBuf], symbol: &str, header_name: &str) {
+    let mut source = String::new();
+    for cl_path in cl_paths {
+        println!("cargo:rerun-if-changed={}", cl_path.display());
+        let part = std::fs::read_to_string(cl_path)
+            .unwrap_or_else(|err| panic!("reading {}: {err}", cl_path.display()));
+        if part.contains(")ocl") {
+            panic!("{} contains the raw-string delimiter", cl_path.display());
+        }
+        source.push_str(&part);
+        if !part.ends_with('\n') {
+            source.push('\n');
+        }
     }
     let header = format!("static const char {symbol}[] = R\"ocl(\n{source}\n)ocl\";\n");
     let dest = out_dir.join(header_name);
     std::fs::write(&dest, header).expect("writing embedded OpenCL kernel");
-    println!("cargo:rerun-if-changed={}", cl_path.display());
 }
 
-fn includes(build: &mut cc::Build, native: &Path, crypto: &Path, shims: &Path) {
-    // shims first, so sodium.h and tinyformat.h are ours rather than a system copy.
+fn includes(build: &mut cc::Build, native: &Path, crypto: &Path) {
     // native makes crypto/haraka.h resolve. crypto is an external include, so
     // warnings in those vendored headers stay out of this build. Our files
     // still compile with -Wall -Wextra.
-    build
-        .include(shims)
-        .include(native)
-        .include_external(crypto);
+    build.include(native).include_external(crypto);
 }
 
 /// x86_64 startup check. Compiled for the baseline even when the hash
@@ -361,50 +377,17 @@ fn cpu_level_v3() -> bool {
 }
 
 fn aarch64_cross() -> bool {
-    if target_arch() != "aarch64" {
-        return false;
-    }
+    target_arch() == "aarch64" && cross_compile()
+}
+
+fn cross_compile() -> bool {
     let host = std::env::var("HOST").unwrap_or_default();
     let target = std::env::var("TARGET").unwrap_or_default();
     !host.is_empty() && host != target
 }
 
-// Clang, not the GNU cross compiler: loop distribution is the LLVM pass.
-// The portable objects and the final link stay on aarch64-linux-gnu-g++.
-// sse2neon.h rejects clang older than 11, so a chosen clang below that fails
-// here instead of deep in that header.
-fn aarch64_clang() -> PathBuf {
-    if let Some(path) = std::env::var_os("VAIM_AARCH64_CLANG") {
-        let path = PathBuf::from(path);
-        if path.is_file() {
-            note_aarch64_clang(&path);
-            return path;
-        }
-        panic!("VAIM_AARCH64_CLANG={} is not a file", path.display());
-    }
-    if let Some(path) = on_path(clang_search_names()) {
-        note_aarch64_clang(&path);
-        return path;
-    }
-    panic!(
-        "aarch64 hash objects need clang 11 or newer (clang-21 down to clang-11, or clang) on PATH, or VAIM_AARCH64_CLANG"
-    );
-}
-
-fn note_aarch64_clang(path: &Path) {
-    static ONCE: OnceLock<()> = OnceLock::new();
-    ONCE.get_or_init(|| {
-        let version = clang_version_line(path);
-        println!(
-            "cargo:warning=aarch64 clang: {} ({version})",
-            path.display()
-        );
-        if let Some(major) = clang_major(&version) {
-            if let Some(err) = clang_too_old_message(major) {
-                panic!("{err}");
-            }
-        }
-    });
+fn linux_target() -> bool {
+    std::env::var("CARGO_CFG_TARGET_OS").ok().as_deref() == Some("linux")
 }
 
 fn clang_version_line(path: &Path) -> String {
@@ -459,23 +442,6 @@ fn on_path(names: &[&str]) -> Option<PathBuf> {
     None
 }
 
-/// Native Linux x86_64. zig (--glibc), AArch64, MinGW, and a cross
-/// compile keep the compiler they already use.
-fn native_linux_x86_64() -> bool {
-    if zig_glibc() {
-        return false;
-    }
-    if std::env::var("CARGO_CFG_TARGET_OS").ok().as_deref() != Some("linux") {
-        return false;
-    }
-    if target_arch() != "x86_64" {
-        return false;
-    }
-    let host = std::env::var("HOST").unwrap_or_default();
-    let target = std::env::var("TARGET").unwrap_or_default();
-    host.is_empty() || host == target
-}
-
 /// Names the cc crate checks for CC or CXX, highest priority first.
 fn compiler_env_names(cxx: bool) -> [String; 4] {
     let env = if cxx { "CXX" } else { "CC" };
@@ -497,34 +463,221 @@ fn compiler_env_names(cxx: bool) -> [String; 4] {
 
 /// The first variable that is set wins. A blank value is not a compiler,
 /// and the cc crate does not fall through to a later name.
-fn caller_chose_compiler(names: &[String]) -> bool {
+fn chosen_compiler(names: &[String]) -> Option<String> {
     for name in names {
         let Some(value) = std::env::var_os(name) else {
             continue;
         };
-        return !value.to_string_lossy().trim().is_empty();
+        let text = value.to_string_lossy().trim().to_string();
+        if text.is_empty() {
+            return None;
+        }
+        return Some(text);
     }
-    false
+    None
 }
 
-/// Hash objects on native Linux x86_64 use clang or clang++ when that
-/// tool is on PATH and the caller did not pick a compiler. cpu_level.c
-/// does not come through here. A missing tool stays on cc or c++.
-fn prefer_host_clang(build: &mut cc::Build, cxx: bool) {
-    if !native_linux_x86_64() {
-        return;
+struct ChosenCompilers {
+    cc: Option<String>,
+    cxx: Option<String>,
+}
+
+fn chosen_compilers() -> &'static Mutex<ChosenCompilers> {
+    static CHOSEN: OnceLock<Mutex<ChosenCompilers>> = OnceLock::new();
+    CHOSEN.get_or_init(|| {
+        Mutex::new(ChosenCompilers {
+            cc: None,
+            cxx: None,
+        })
+    })
+}
+
+fn remember_compiler(cxx: bool, compiler: &str) {
+    let mut chosen = chosen_compilers()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let slot = if cxx { &mut chosen.cxx } else { &mut chosen.cc };
+    if slot.is_none() {
+        *slot = Some(compiler.to_string());
+    }
+}
+
+fn remember_default_compiler(cxx: bool) {
+    let names = compiler_env_names(cxx);
+    let fallback = if cxx { "c++" } else { "cc" };
+    let compiler = chosen_compiler(&names).unwrap_or_else(|| fallback.to_string());
+    remember_compiler(cxx, &compiler);
+}
+
+fn compiler_is_clang(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("clang"))
+}
+
+fn require_clang_11(path: &Path) {
+    let version = clang_version_line(path);
+    if let Some(major) = clang_major(&version) {
+        if let Some(err) = clang_too_old_message(major) {
+            panic!("{err}");
+        }
+    }
+}
+
+fn missing_clang_message() -> String {
+    let override_hint = if target_arch() == "aarch64" {
+        " Set VAIM_AARCH64_CLANG to the compiler if it is not on PATH."
+    } else {
+        ""
+    };
+    format!(
+        "Linux hash objects need clang 11 or newer on PATH (clang-21 down to clang-11, or clang). Install clang (sudo apt install clang).{override_hint}"
+    )
+}
+
+/// Clang for every Linux hash object, native or cross. zig (--glibc) keeps
+/// zig c++, and Windows keeps MinGW. A CC or CXX value from the shell wins.
+/// cpu_level.c does not come through here. The final link stays on g++.
+fn linux_clang_path() -> PathBuf {
+    if target_arch() == "aarch64" {
+        if let Some(raw) = std::env::var_os("VAIM_AARCH64_CLANG") {
+            let path = PathBuf::from(raw);
+            if path.is_file() {
+                return path;
+            }
+            panic!("VAIM_AARCH64_CLANG={} is not a file", path.display());
+        }
+    }
+    if let Some(path) = on_path(clang_search_names()) {
+        return path;
+    }
+    panic!("{}", missing_clang_message());
+}
+
+/// Returns true when the compiler that will build this object is clang, so
+/// the caller can pass LLVM flags. A shell override that is not clang stays
+/// in place and gets none of those flags.
+fn use_linux_clang(build: &mut cc::Build, cxx: bool) -> bool {
+    if !linux_target() || zig_glibc() {
+        remember_default_compiler(cxx);
+        return false;
     }
     println!("cargo:rerun-if-env-changed=PATH");
     let names = compiler_env_names(cxx);
     for name in &names {
         println!("cargo:rerun-if-env-changed={name}");
     }
-    if caller_chose_compiler(&names) {
+    if let Some(chosen) = chosen_compiler(&names) {
+        let path = PathBuf::from(&chosen);
+        remember_compiler(cxx, &chosen);
+        if compiler_is_clang(&path) {
+            require_clang_11(&path);
+            return true;
+        }
+        return false;
+    }
+    let path = linux_clang_path();
+    require_clang_11(&path);
+    remember_compiler(cxx, &path.display().to_string());
+    build.compiler(&path);
+    true
+}
+
+fn linker_name() -> String {
+    let target = std::env::var("TARGET").unwrap_or_default();
+    let key = format!(
+        "CARGO_TARGET_{}_LINKER",
+        target.replace(['-', '.'], "_").to_uppercase()
+    );
+    println!("cargo:rerun-if-env-changed={key}");
+    println!("cargo:rerun-if-env-changed=RUSTC_LINKER");
+    for name in [key.as_str(), "RUSTC_LINKER"] {
+        if let Ok(value) = std::env::var(name) {
+            let value = value.trim();
+            if !value.is_empty() {
+                return value.to_string();
+            }
+        }
+    }
+    // Cargo does not copy target.<triple>.linker into the build script
+    // environment. The file is the other place this repo sets it.
+    if let Some(linker) = config_linker(&target) {
+        return linker;
+    }
+    "cc".to_string()
+}
+
+fn config_linker(target: &str) -> Option<String> {
+    let manifest = std::env::var_os("CARGO_MANIFEST_DIR")?;
+    let path = PathBuf::from(manifest).join(".cargo/config.toml");
+    println!("cargo:rerun-if-changed={}", path.display());
+    let text = std::fs::read_to_string(&path).ok()?;
+    let header = format!("[target.{target}]");
+    let mut in_table = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_table = trimmed == header;
+            continue;
+        }
+        if !in_table {
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "linker" {
+            continue;
+        }
+        let value = value.trim().trim_matches('"').trim();
+        if !value.is_empty() {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+fn print_toolchain() {
+    let chosen = chosen_compilers()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let Some(compile) = (match (&chosen.cc, &chosen.cxx) {
+        (Some(cc), Some(cxx)) if cc == cxx => Some(cc.clone()),
+        (Some(cc), Some(cxx)) => Some(format!("c {cc}, c++ {cxx}")),
+        (Some(cc), None) => Some(cc.clone()),
+        (None, Some(cxx)) => Some(cxx.clone()),
+        (None, None) => None,
+    }) else {
+        return;
+    };
+    let target = std::env::var("TARGET").unwrap_or_else(|_| "unknown".to_string());
+    let kind = if cross_compile() { "cross" } else { "native" };
+    println!(
+        "cargo:warning=toolchain: {kind} {target}, compile {compile}, link {}",
+        linker_name()
+    );
+}
+
+/// Loop distribution is an LLVM pass, so every aarch64 clang compile asks
+/// for it. The header list is only for a cross compile: host clang would
+/// otherwise search its own C headers and miss asm/errno.h. A native clang
+/// already finds the system headers. Those paths skip GCC's own include
+/// directory so clang keeps arm_neon.h. C objects skip libstdc++: its
+/// stdatomic.h does not include_next the C header unless __cplusplus is set.
+fn aarch64_clang_flags(flags: &mut cc::Build, cxx: bool, using_clang: bool) {
+    if !using_clang {
         return;
     }
-    let tool = if cxx { "clang++" } else { "clang" };
-    if let Some(path) = on_path(&[tool]) {
-        build.compiler(path);
+    flags.flag("-mllvm").flag("-enable-loop-distribute");
+    if !aarch64_cross() {
+        return;
+    }
+    flags.flag("--target=aarch64-linux-gnu").flag("-nostdinc++");
+    for path in cross_cxx_include_paths() {
+        if !cxx && libstdcxx_include(path) {
+            continue;
+        }
+        flags.flag("-isystem").flag(path);
     }
 }
 
@@ -536,35 +689,19 @@ fn warn_flags(build: &mut cc::Build, own: bool) -> &mut cc::Build {
     }
 }
 
-fn simd_flags(
-    build: &mut cc::Build,
-    native: &Path,
-    crypto: &Path,
-    shims: &Path,
-    own: bool,
-    cxx: bool,
-) {
-    includes(build, native, crypto, shims);
+fn simd_flags(build: &mut cc::Build, native: &Path, crypto: &Path, own: bool, cxx: bool) {
+    includes(build, native, crypto);
     // SIMD objects build at -O3. Unrolling and omitting the frame pointer
     // apply to GCC, Clang, and MinGW. Scalar objects stay at -O2. A debug
     // or test build would otherwise compile these objects at -O0.
     build.opt_level(3);
-    if aarch64_cross() && !zig_glibc() {
-        // Hash objects only. The final link stays aarch64-linux-gnu-g++.
-        // A native aarch64 build keeps the system g++ so it finds the
-        // installed C++ headers without a cross target.
-        // --glibc leaves the compiler as zig c++, which has its own headers.
-        build.compiler(aarch64_clang());
-    }
-    prefer_host_clang(build, cxx);
+    let using_clang = use_linux_clang(build, cxx);
     let flags = warn_flags(build.flag("-fPIC"), own);
     flags.flag("-funroll-loops").flag("-fomit-frame-pointer");
     if target_arch() == "aarch64" {
         // AES and PMULL. The runtime check still refuses this path without them.
         // Scheduling stays generic armv8-a. Alignment applies to g++ and
-        // Clang. Loop distribution is a Clang pass, so only the cross
-        // build asks for it.
-        // zig cc treats -march as an LLVM CPU name, so armv8-a+crypto
+        // Clang. zig cc treats -march as an LLVM CPU name, so armv8-a+crypto
         // becomes the unknown CPU armv8. generic+crypto is armv8-a plus AES.
         if zig_glibc() {
             flags.flag("-mcpu=generic+crypto");
@@ -572,26 +709,7 @@ fn simd_flags(
             flags.flag("-march=armv8-a+crypto");
         }
         flags.flag("-pthread").flag("-falign-functions=16");
-        if aarch64_cross() && !zig_glibc() {
-            // clang 10 searches the host C headers and then misses asm/errno.h.
-            // Pass every path g++ reports, in order, except GCC's include and
-            // include-fixed directories, so clang keeps its own arm_neon.h.
-            // C objects skip the libstdc++ directories. Those headers use
-            // include_next for the C library, and clang does not continue
-            // that search from -cxx-isystem into -isystem, so the C++ objects
-            // still get the same -isystem list as before.
-            flags
-                .flag("--target=aarch64-linux-gnu")
-                .flag("-mllvm")
-                .flag("-enable-loop-distribute")
-                .flag("-nostdinc++");
-            for path in cross_cxx_include_paths() {
-                if !cxx && libstdcxx_include(path) {
-                    continue;
-                }
-                flags.flag("-isystem").flag(path);
-            }
-        }
+        aarch64_clang_flags(flags, cxx, using_clang);
     } else {
         // These flags apply only when the AES objects are compiled. The hash
         // sources call AES-NI, PCLMUL, and SSE4.2, so those stay on here.
@@ -705,19 +823,12 @@ fn lanes_enabled(aes: bool) -> bool {
     }
 }
 
-fn scalar_flags(
-    build: &mut cc::Build,
-    native: &Path,
-    crypto: &Path,
-    shims: &Path,
-    own: bool,
-    cxx: bool,
-) {
-    includes(build, native, crypto, shims);
+fn scalar_flags(build: &mut cc::Build, native: &Path, crypto: &Path, own: bool, cxx: bool) {
+    includes(build, native, crypto);
     // Stay at -O2. -O3 widens the emulated intrinsics, and these objects are
     // the fallback for CPUs that lack the AES path.
     build.opt_level(2);
-    prefer_host_clang(build, cxx);
+    let using_clang = use_linux_clang(build, cxx);
     let flags = warn_flags(build.flag("-fPIC"), own);
     if target_arch() == "aarch64" {
         // NEON only. Crypto instructions stay out of the portable objects.
@@ -727,6 +838,7 @@ fn scalar_flags(
         } else {
             flags.flag("-march=armv8-a");
         }
+        aarch64_clang_flags(flags, cxx, using_clang);
     } else {
         // No AVX and no BMI2, so the compiler does not rewrite the emulated
         // intrinsics into the instructions they emulate.

@@ -79,6 +79,6 @@ fn clang_too_old_message(major: u32) -> Option<String> {
         return None;
     }
     Some(format!(
-        "clang {major} is too old for the aarch64 build. clang 11 or newer is required."
+        "clang {major} is too old. clang 11 or newer is required. Install clang."
     ))
 }

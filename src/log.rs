@@ -210,6 +210,34 @@ fn format_line(elapsed: f64, level: &str, component: &str, message: &str) -> Str
     format!("[{elapsed:>9.3}] {level:<5} {component}: {message}")
 }
 
+/// Quote pool-supplied text so it cannot look like a miner log line.
+/// The body is flattened, `"` and `\` are escaped, and `[` `]` become
+/// parentheses. The body is at most 240 bytes.
+pub fn pool_field(text: &str) -> String {
+    const CAP: usize = 240;
+    let flat = flatten(text);
+    let mut body = String::new();
+    for ch in flat.chars() {
+        let extra = match ch {
+            '"' | '\\' => 2,
+            _ => ch.len_utf8(),
+        };
+        if body.len() + extra > CAP {
+            break;
+        }
+        match ch {
+            '"' | '\\' => {
+                body.push('\\');
+                body.push(ch);
+            }
+            '[' => body.push('('),
+            ']' => body.push(')'),
+            _ => body.push(ch),
+        }
+    }
+    format!("\"{body}\"")
+}
+
 fn flatten(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -240,7 +268,12 @@ fn flatten(text: &str) -> String {
     out
 }
 
-fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, intro: char) {
+/// Three decimal places, matching the hashrate log lines.
+pub(crate) fn round3(value: f64) -> f64 {
+    (value * 1000.0).round() / 1000.0
+}
+
+pub(crate) fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, intro: char) {
     if intro == '\u{9b}' {
         skip_csi(chars);
         return;
@@ -265,7 +298,7 @@ fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, intro: char
     }
 }
 
-fn skip_csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+pub(crate) fn skip_csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
     for ch in chars.by_ref() {
         if ('@'..='~').contains(&ch) {
             break;
@@ -273,7 +306,7 @@ fn skip_csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
     }
 }
 
-fn skip_osc(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+pub(crate) fn skip_osc(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
     while let Some(ch) = chars.next() {
         if ch == '\u{7}' {
             break;

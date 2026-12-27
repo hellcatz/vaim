@@ -52,9 +52,6 @@
 #include <x86intrin.h>
 #endif // !WIN32
 
-#include <boost/thread.hpp>
-#include "tinyformat.h"
-
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -115,12 +112,8 @@ extern thread_local thread_specific_ptr verusclhasher_lanes;
 
 extern int __cpuverusoptimized;
 
-__m128i __verusclmulwithoutreduction64alignedrepeat(__m128i *randomsource, const __m128i buf[4], uint64_t keyMask, __m128i **pMoveScratch);
-__m128i __verusclmulwithoutreduction64alignedrepeat_sv2_1(__m128i *randomsource, const __m128i buf[4], uint64_t keyMask, __m128i **pMoveScratch);
 __m128i __verusclmulwithoutreduction64alignedrepeat_sv2_2(__m128i *randomsource, const __m128i buf[4], uint64_t keyMask, __m128i **pMoveScratch);
 __m128i __verusclmulwithoutreduction64alignedrepeat_sv2_3(__m128i *randomsource, const __m128i buf[4], uint64_t keyMask, __m128i **pMoveScratch);
-__m128i __verusclmulwithoutreduction64alignedrepeat_port(__m128i *randomsource, const __m128i buf[4], uint64_t keyMask, __m128i **pMoveScratch);
-__m128i __verusclmulwithoutreduction64alignedrepeat_sv2_1_port(__m128i *randomsource, const __m128i buf[4], uint64_t keyMask, __m128i **pMoveScratch);
 __m128i __verusclmulwithoutreduction64alignedrepeat_sv2_2_port(__m128i *randomsource, const __m128i buf[4], uint64_t keyMask, __m128i **pMoveScratch);
 __m128i __verusclmulwithoutreduction64alignedrepeat_sv2_3_port(__m128i *randomsource, const __m128i buf[4], uint64_t keyMask, __m128i **pMoveScratch);
 
@@ -162,13 +155,7 @@ inline void ForceCPUVerusOptimized(bool trueorfalse)
     __cpuverusoptimized = trueorfalse;
 };
 
-uint64_t verusclhash(void * random, const unsigned char buf[64], uint64_t keyMask, __m128i **pMoveScratch);
-uint64_t verusclhash_port(void * random, const unsigned char buf[64], uint64_t keyMask, __m128i **pMoveScratch);
-uint64_t verusclhash_sv2_1(void * random, const unsigned char buf[64], uint64_t keyMask, __m128i **pMoveScratch);
-uint64_t verusclhash_sv2_2(void * random, const unsigned char buf[64], uint64_t keyMask, __m128i **pMoveScratch);
 uint64_t verusclhash_sv2_3(void * random, const unsigned char buf[64], uint64_t keyMask, __m128i **pMoveScratch);
-uint64_t verusclhash_sv2_1_port(void * random, const unsigned char buf[64], uint64_t keyMask, __m128i **pMoveScratch);
-uint64_t verusclhash_sv2_2_port(void * random, const unsigned char buf[64], uint64_t keyMask, __m128i **pMoveScratch);
 uint64_t verusclhash_sv2_3_port(void * random, const unsigned char buf[64], uint64_t keyMask, __m128i **pMoveScratch);
 void *alloc_aligned_buffer(uint64_t bufSize);
 
@@ -178,32 +165,9 @@ void *alloc_aligned_buffer(uint64_t bufSize);
 
 #ifdef __cplusplus
 
-#include <vector>
-#include <string>
-#include <iostream>
+#include <cstdlib>
 
-template <typename T>
-inline std::string LEToHex(const T &pt)
-{
-    std::stringstream ss;
-    for (int l = sizeof(T) - 1; l >= 0; l--)
-    {
-        ss << strprintf("%02x", *((unsigned char *)&pt + l));
-    }
-    return ss.str();
-}
-
-inline std::string HexBytes(const unsigned char *buf, int size)
-{
-    std::stringstream ss;
-    for (int l = 0; l < size; l++)
-    {
-        ss << strprintf("%02x", *(buf + l));
-    }
-    return ss.str();
-}
-
-// special high speed hasher for VerusHash 2.0
+// VerusHash 2.3 only. Older solution versions are not hashed.
 struct verusclhasher {
     uint64_t keySizeInBytes;
     uint64_t keyMask;
@@ -221,61 +185,20 @@ struct verusclhasher {
     }
 
     // align on 256 bit boundary at end
-    verusclhasher(uint64_t keysize=VERUSKEYSIZE, int solutionVersion=SOLUTION_VERUSHHASH_V2) : keySizeInBytes((keysize >> 5) << 5)
+    verusclhasher(uint64_t keysize=VERUSKEYSIZE, int solutionVersion=SOLUTION_VERUSHHASH_V2_3) : keySizeInBytes((keysize >> 5) << 5)
     {
+        (void)solutionVersion;
 #if defined(ENABLE_VERUS_ISA)
         if (IsCPUVerusOptimized())
         {
-            if (solutionVersion >= SOLUTION_VERUSHHASH_V2_1)
-            {
-                if (solutionVersion >= SOLUTION_VERUSHHASH_V2_3)
-                {
-                    verusclhashfunction = &verusclhash_sv2_3;
-                    verusinternalclhashfunction = &__verusclmulwithoutreduction64alignedrepeat_sv2_3;
-                }
-                else if (solutionVersion >= SOLUTION_VERUSHHASH_V2_2)
-                {
-                    verusclhashfunction = &verusclhash_sv2_2;
-                    verusinternalclhashfunction = &__verusclmulwithoutreduction64alignedrepeat_sv2_2;
-                }
-                else
-                {
-                    verusclhashfunction = &verusclhash_sv2_1;
-                    verusinternalclhashfunction = &__verusclmulwithoutreduction64alignedrepeat_sv2_1;
-                }
-            }
-            else
-            {
-                verusclhashfunction = &verusclhash;
-                verusinternalclhashfunction = &__verusclmulwithoutreduction64alignedrepeat;
-            }
+            verusclhashfunction = &verusclhash_sv2_3;
+            verusinternalclhashfunction = &__verusclmulwithoutreduction64alignedrepeat_sv2_3;
         }
         else
 #endif
         {
-            if (solutionVersion >= SOLUTION_VERUSHHASH_V2_1)
-            {
-                if (solutionVersion >= SOLUTION_VERUSHHASH_V2_3)
-                {
-                    verusclhashfunction = &verusclhash_sv2_3_port;
-                    verusinternalclhashfunction = &__verusclmulwithoutreduction64alignedrepeat_sv2_3_port;
-                }
-                else if (solutionVersion >= SOLUTION_VERUSHHASH_V2_2)
-                {
-                    verusclhashfunction = &verusclhash_sv2_2_port;
-                    verusinternalclhashfunction = &__verusclmulwithoutreduction64alignedrepeat_sv2_2_port;
-                }
-                else
-                {
-                    verusclhashfunction = &verusclhash_sv2_1_port;
-                    verusinternalclhashfunction = &__verusclmulwithoutreduction64alignedrepeat_sv2_1_port;
-                }
-            }
-            else
-            {
-                verusclhashfunction = &verusclhash_port;
-                verusinternalclhashfunction = &__verusclmulwithoutreduction64alignedrepeat_port;
-            }
+            verusclhashfunction = &verusclhash_sv2_3_port;
+            verusinternalclhashfunction = &__verusclmulwithoutreduction64alignedrepeat_sv2_3_port;
         }
 
         // if we changed, change it
@@ -314,12 +237,6 @@ struct verusclhasher {
 #endif
     }
 
-    inline void *gethasherrefresh()
-    {
-        verusclhash_descr *pdesc = (verusclhash_descr *)verusclhasher_descr.get();
-        return (unsigned char *)verusclhasher_key.get() + pdesc->keySizeInBytes;
-    }
-
     // returns a per thread, writeable scratch pad that has enough space to hold a pointer for each
     // mutated entry in the refresh hash
     inline __m128i **getpmovescratch(void *hasherrefresh)
@@ -335,41 +252,6 @@ struct verusclhasher {
     inline uint64_t keyrefreshsize() const
     {
         return keyMask + 1;
-    }
-
-    inline void *fixupkey(void *hashKey, verusclhash_descr &desc)
-    {
-        unsigned char *ret = (unsigned char *)hashKey;
-        uint32_t ofs = desc.keySizeInBytes >> 4;
-        __m128i **ppfixup = getpmovescratch(ret + desc.keySizeInBytes); // past the part to refresh from
-        for (__m128i *pfixup = *ppfixup; pfixup; pfixup = *++ppfixup)
-        {
-            *pfixup = *(pfixup + ofs); // we hope the compiler cancels this operation out before add
-        }
-        return hashKey;
-    }
-
-    // this prepares a key for hashing and mutation by copying it from the original key for this block
-    // WARNING!! this does not check for NULL ptr, so make sure the buffer is allocated
-    inline void *gethashkey()
-    {
-        unsigned char *ret = (unsigned char *)verusclhasher_key.get();
-        return fixupkey(ret, *(verusclhash_descr *)verusclhasher_descr.get());
-    }
-
-    inline uint64_t operator()(const unsigned char buf[64]) const {
-        unsigned char *pkey = (unsigned char *)verusclhasher_key.get();
-        verusclhash_descr *pdesc = (verusclhash_descr *)verusclhasher_descr.get();
-        return (*verusclhashfunction)(pkey, buf, keyMask, (__m128i **)(pkey + (pdesc->keySizeInBytes + keyrefreshsize())));
-    }
-
-    inline uint64_t operator()(const unsigned char buf[64], void *pkey) const {
-        verusclhash_descr *pdesc = (verusclhash_descr *)verusclhasher_descr.get();
-        return (*verusclhashfunction)(pkey, buf, keyMask, (__m128i **)((unsigned char *)pkey + (pdesc->keySizeInBytes + keyrefreshsize())));
-    }
-
-    inline uint64_t operator()(const unsigned char buf[64], void *pkey, __m128i **pMoveScratch) const {
-        return (*verusclhashfunction)((unsigned char *)pkey, buf, keyMask, pMoveScratch);
     }
 };
 

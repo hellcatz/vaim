@@ -1,3 +1,40 @@
 /target
 /docs/
 /tools
+
+# Live miner config and the runtime tune file. The example stays tracked.
+config.json
+ccminer.conf
+vaim-tune.txt
+
+# Credentials and private keys.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p8
+*.p12
+*.pfx
+id_rsa
+id_rsa.pub
+id_ed25519
+id_ed25519.pub
+id_ecdsa
+id_ecdsa.pub
+.git-credentials
+.netrc
+credentials.json
+secrets.json
+*.token
+
+# Nested Git metadata. This repository's own .git directory is not a worktree file.
+.git/
+
+# Editor and OS leftovers.
+.DS_Store
+Thumbs.db
+*~
+*.swp
+*.swo
+*.rs.bk

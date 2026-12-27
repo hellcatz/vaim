@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 hellcatz
-// OpenCL VerusHash 2.3. The CPU uploads one job. Each work-item copies the
-// key, writes its nonce, and runs the full hash.
+// OpenCL VerusHash 2.3. The CPU uploads one job. Three kernels hash it:
+// single, lanes, and sparse. vaim_gpu_set_mode picks one kernel for every
+// GPU. With no mode and no VAIM_OPENCL_MODE, each GPU is timed and the
+// fastest kernel is saved. A kernel that cannot launch uses single when
+// single matches the CPU. vaim_gpu_set_bench or VAIM_OPENCL_BENCH times
+// the kernels that matched when a mode was requested.
 
 #include "opencl_hash.h"
 
@@ -40,18 +44,39 @@ extern "C" int vaim_interrupt_requested(void);
 namespace {
 
 constexpr uint32_t kKeyBytes = VAIM_KEY_BYTES;
+// Sparse keeps the header lanes in registers, so scratch is the key only.
+constexpr uint32_t kScratchBytes = kKeyBytes;
 constexpr uint32_t kHitCap = 4096;
 constexpr uint32_t kLimbCap = 32;
 constexpr uint32_t kInitialStep = 2048;
 constexpr uint32_t kMinStep = 128;
-// One mutable key per nonce. 65536 keys is about 552 MB, enough waves to
-// hide the random key gathers without asking a small GPU for more.
-constexpr uint32_t kMaxStep = 1u << 16;
+// One mutable key per nonce. The automatic cap is 131072 keys in one
+// scratch buffer, kept inside a quarter of the device. A 3 GB GPU stays
+// at 65536. An explicit power of two up to 2097152 still uses one buffer
+// and steps down to the largest allocation the driver accepts.
+constexpr uint32_t kMaxStep = 1u << 17;
+constexpr uint32_t kBatchMax = 1u << 21;
 constexpr uint32_t kStepTargetMs = 100;
 constexpr int kMaxListed = 16;
 static_assert(kMaxListed == VAIM_OPENCL_LISTED, "the Rust list holds kMaxListed rows");
 static_assert(VAIM_OPENCL_ROW_BYTES == 400, "each device row fits in 400 bytes");
 constexpr int kMaxSlots = 8;
+
+constexpr int kKernelSingle = 0;
+constexpr int kKernelLanes = 1;
+constexpr int kKernelSparse = 2;
+constexpr int kKernelCount = 3;
+
+struct OpenClKernel {
+    const char* symbol;
+    const char* name;
+};
+
+constexpr OpenClKernel kOpenClKernels[kKernelCount] = {
+    {"vaim_verus_single", "single"},
+    {"vaim_verus_lanes", "lanes"},
+    {"vaim_verus_sparse", "sparse"},
+};
 
 using cl_int = int32_t;
 using cl_uint = uint32_t;
@@ -98,13 +123,18 @@ constexpr cl_uint CL_DEVICE_TOPOLOGY_TYPE_PCIE_AMD = 1;
 constexpr cl_uint CL_CONTEXT_PLATFORM = 0x1084;
 constexpr cl_uint CL_PROGRAM_BUILD_LOG = 0x1183;
 constexpr cl_uint CL_KERNEL_WORK_GROUP_SIZE = 0x11B0;
+constexpr cl_uint CL_KERNEL_LOCAL_MEM_SIZE = 0x11B2;
 constexpr cl_uint CL_KERNEL_PREFERRED_WORK_GROUP_SIZE_MULTIPLE = 0x11B3;
+constexpr cl_uint CL_KERNEL_PRIVATE_MEM_SIZE = 0x11B4;
+constexpr cl_uint CL_DEVICE_VENDOR = 0x102C;
 constexpr cl_mem_flags CL_MEM_READ_WRITE = 1u << 0;
 constexpr cl_mem_flags CL_MEM_READ_ONLY = 1u << 2;
 constexpr cl_mem_flags CL_MEM_COPY_HOST_PTR = 1u << 5;
 constexpr cl_uint CL_TRUE = 1;
-// __local in vaim_verus_hash: 1024 uint tables, the key, two
+// __local in vaim_verus_lanes: 1024 uint tables, the key, two
 // 256-ulong accumulators, 8 uint counts, and 8 lists of 256 uints.
+// vaim_verus_sparse is smaller: the AES table and the 18*128 mask,
+// 13312 bytes. It must stay under this gate.
 constexpr cl_ulong kKernelLocalBytes = 25248;
 static_assert(kKernelLocalBytes == (1024u * 4u) + kKeyBytes + (256u * 8u) + (256u * 8u) + (8u * 4u) +
                                         (8u * 256u * 4u),
@@ -181,6 +211,11 @@ struct Slot {
     cl_command_queue queue = nullptr;
     cl_program program = nullptr;
     cl_kernel kernel = nullptr;
+    cl_kernel kernels[kKernelCount] = {};
+    size_t locals[kKernelCount] = {};
+    // 1 after that kernel matched the CPU on this open.
+    int kernel_ok[kKernelCount] = {};
+    int kernel_pick = 1;
     cl_device_id device = nullptr;
     cl_mem block_mem = nullptr;
     cl_mem key_mem = nullptr;
@@ -200,6 +235,13 @@ struct Slot {
     int list_index = 0;
     char name[256] = {};
     char pci[32] = {};
+    char platform[256] = {};
+    // 1 when auto-tune chose the kernel. An explicit mode leaves this at 0.
+    int tune_set = 0;
+    // 1 when this open timed the device.
+    int tune_measured = 0;
+    int tune_mode = -1;
+    double tune_rates[kKernelCount] = {};
 };
 
 Loader g;
@@ -210,6 +252,26 @@ char g_forced_platform[128] = {};
 Slot g_slots[kMaxSlots];
 int g_nslots = 0;
 int g_enable = -1;
+// -1 keeps VAIM_OPENCL_MODE. An empty VAIM_OPENCL_MODE measures each GPU.
+// 0, 1, and 2 are single, lanes, and sparse for every GPU.
+int g_mode_override = -1;
+// -1 measures that listed device. 0, 1, and 2 reuse a saved kernel.
+// Cleared at the end of vaim_gpu_open. An explicit mode ignores these.
+// A zero-filled array would select single, so the constructor writes -1.
+struct DeviceModes {
+    int values[kMaxListed];
+    DeviceModes() { clear(); }
+    void clear() {
+        for (int& value : values) {
+            value = -1;
+        }
+    }
+};
+DeviceModes g_device_mode;
+// -1 keeps VAIM_OPENCL_BENCH. 0 is off. 1 times the three kernels.
+int g_bench_override = -1;
+// 0 keeps VAIM_OPENCL_BATCH, else the automatic 131072 ceiling.
+uint32_t g_batch_cap = 0;
 char g_fail[512] = {};
 uint32_t g_tables[1024];
 bool g_tables_ready = false;
@@ -368,7 +430,13 @@ void release_slot(Slot& s) {
         if (s.hits) g.clReleaseMemObject(s.hits);
         if (s.limbs) g.clReleaseMemObject(s.limbs);
     }
-    if (g.clReleaseKernel && s.kernel) g.clReleaseKernel(s.kernel);
+    if (g.clReleaseKernel) {
+        for (cl_kernel kernel : s.kernels) {
+            if (kernel) {
+                g.clReleaseKernel(kernel);
+            }
+        }
+    }
     if (g.clReleaseProgram && s.program) g.clReleaseProgram(s.program);
     if (g.clReleaseCommandQueue && s.queue) g.clReleaseCommandQueue(s.queue);
     if (g.clReleaseContext && s.ctx) g.clReleaseContext(s.ctx);
@@ -377,6 +445,13 @@ void release_slot(Slot& s) {
     s.queue = nullptr;
     s.program = nullptr;
     s.kernel = nullptr;
+    for (cl_kernel& kernel : s.kernels) {
+        kernel = nullptr;
+    }
+    s.kernel_pick = 1;
+    for (int& ok : s.kernel_ok) {
+        ok = 0;
+    }
     s.device = nullptr;
     s.block_mem = nullptr;
     s.key_mem = nullptr;
@@ -393,6 +468,13 @@ void release_slot(Slot& s) {
     s.list_index = 0;
     s.name[0] = 0;
     s.pci[0] = 0;
+    s.platform[0] = 0;
+    s.tune_set = 0;
+    s.tune_measured = 0;
+    s.tune_mode = -1;
+    for (double& rate : s.tune_rates) {
+        rate = 0;
+    }
 }
 
 // A second OpenCL info call with a buffer shorter than the queried length
@@ -689,6 +771,7 @@ bool list_gpus() {
 }
 
 uint32_t choose_batch(cl_device_id device);
+bool alloc_scratch(Slot& s, cl_device_id device, int list_index);
 
 void read_platform_name(cl_platform_id platform, char* out, size_t cap) {
     if (out == nullptr || cap == 0) {
@@ -721,15 +804,46 @@ bool read_driver_version(cl_device_id device, char* out, size_t cap) {
 struct BuildCall {
     cl_program program;
     cl_device_id device;
+    int nvidia;
 };
+
+bool text_has_nvidia(const char* text) {
+    if (text == nullptr) {
+        return false;
+    }
+    const char needle[] = "nvidia";
+    for (size_t i = 0; text[i] != 0; ++i) {
+        size_t k = 0;
+        while (needle[k] != 0) {
+            char c = text[i + k];
+            if (c >= 'A' && c <= 'Z') {
+                c = static_cast<char>(c - 'A' + 'a');
+            }
+            if (c != needle[k]) {
+                break;
+            }
+            k += 1;
+        }
+        if (needle[k] == 0) {
+            return true;
+        }
+    }
+    return false;
+}
 
 int run_cl_build(void* user) {
     auto* call = static_cast<BuildCall*>(user);
     // KEY_LANES is VAIM_KEY_BYTES/16. The kernel keeps the same fallback
-    // only when this option is absent.
-    char options[80];
-    std::snprintf(options, sizeof(options), "-cl-std=CL1.2 -DKEY_LANES=(%u/16)",
-                  static_cast<unsigned>(VAIM_KEY_BYTES));
+    // only when this option is absent. -cl-nv-verbose is NVIDIA-only; other
+    // compilers reject an unknown option and the build fails.
+    char options[128];
+    if (call->nvidia) {
+        std::snprintf(options, sizeof(options), "-cl-std=CL1.2 -DKEY_LANES=(%u/16) -cl-nv-verbose",
+                      static_cast<unsigned>(VAIM_KEY_BYTES));
+    } else {
+        std::snprintf(options, sizeof(options), "-cl-std=CL1.2 -DKEY_LANES=(%u/16)",
+                      static_cast<unsigned>(VAIM_KEY_BYTES));
+    }
     return g.clBuildProgram(call->program, 1, &call->device, options, nullptr, nullptr);
 }
 
@@ -779,10 +893,314 @@ bool local_mem_covers(cl_device_id device, int list_index) {
     return true;
 }
 
+// -1 when `name` is empty or not one of the three kernel names.
+int kernel_named(const char* name) {
+    if (name == nullptr || name[0] == 0) {
+        return -1;
+    }
+    for (int i = 0; i < kKernelCount; ++i) {
+        if (std::strcmp(name, kOpenClKernels[i].name) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// Copies `text` into `buf` without leading or trailing ASCII space.
+const char* trimmed_copy(const char* text, char* buf, size_t cap) {
+    if (buf == nullptr || cap == 0) {
+        return "";
+    }
+    buf[0] = 0;
+    if (text == nullptr) {
+        return buf;
+    }
+    while (*text == ' ' || *text == '\t' || *text == '\n' || *text == '\r') {
+        text += 1;
+    }
+    std::snprintf(buf, cap, "%s", text);
+    size_t n = std::strlen(buf);
+    while (n > 0 && (buf[n - 1] == ' ' || buf[n - 1] == '\t' || buf[n - 1] == '\n' || buf[n - 1] == '\r')) {
+        n -= 1;
+        buf[n] = 0;
+    }
+    return buf;
+}
+
+// -1 when VAIM_OPENCL_MODE is unset. An unknown name warns once and uses lanes.
+int kernel_from_env() {
+    char buf[64];
+    const char* mode = trimmed_copy(std::getenv("VAIM_OPENCL_MODE"), buf, sizeof(buf));
+    if (mode[0] == 0) {
+        return -1;
+    }
+    const int named = kernel_named(mode);
+    if (named < 0) {
+        static int warned = 0;
+        if (warned == 0) {
+            warned = 1;
+            vaim_logf(VAIM_LOG_WARN, "gpu", "OpenCL mode %s is unknown; using lanes", mode);
+        }
+        return kKernelLanes;
+    }
+    return named;
+}
+
+// A flag, config key, or VAIM_OPENCL_MODE names one kernel for every GPU.
+bool mode_is_explicit() {
+    if (g_mode_override >= 0 && g_mode_override < kKernelCount) {
+        return true;
+    }
+    return kernel_from_env() >= 0;
+}
+
+int explicit_mode() {
+    if (g_mode_override >= 0 && g_mode_override < kKernelCount) {
+        return g_mode_override;
+    }
+    return kernel_from_env();
+}
+
+// Saved kernel for this listed device, or -1 when this open should measure it.
+int saved_mode(int list_index) {
+    if (list_index < 0 || list_index >= kMaxListed) {
+        return -1;
+    }
+    const int mode = g_device_mode.values[list_index];
+    if (mode >= 0 && mode < kKernelCount) {
+        return mode;
+    }
+    return -1;
+}
+
+bool batch_allowed(uint32_t n) {
+    return n >= (1u << 16) && n <= kBatchMax && (n & (n - 1u)) == 0u;
+}
+
+enum class EnvBatch { Absent, Ok, Bad };
+
+EnvBatch read_env_batch(uint32_t* out) {
+    const char* text = std::getenv("VAIM_OPENCL_BATCH");
+    if (text == nullptr || text[0] == 0) {
+        return EnvBatch::Absent;
+    }
+    uint32_t named = 0;
+    if (std::strcmp(text, "64k") == 0 || std::strcmp(text, "64K") == 0) {
+        named = 1u << 16;
+    } else if (std::strcmp(text, "128k") == 0 || std::strcmp(text, "128K") == 0 || std::strcmp(text, "132k") == 0 ||
+               std::strcmp(text, "132K") == 0) {
+        named = 1u << 17;
+    } else if (std::strcmp(text, "256k") == 0 || std::strcmp(text, "256K") == 0) {
+        named = 1u << 18;
+    } else if (std::strcmp(text, "512k") == 0 || std::strcmp(text, "512K") == 0) {
+        named = 1u << 19;
+    } else if (std::strcmp(text, "1m") == 0 || std::strcmp(text, "1M") == 0) {
+        named = 1u << 20;
+    } else if (std::strcmp(text, "2m") == 0 || std::strcmp(text, "2M") == 0) {
+        named = kBatchMax;
+    }
+    if (batch_allowed(named)) {
+        *out = named;
+        return EnvBatch::Ok;
+    }
+    char* end = nullptr;
+    const unsigned long parsed = std::strtoul(text, &end, 10);
+    if (end != text && end != nullptr && *end == 0 && parsed <= kBatchMax &&
+        batch_allowed(static_cast<uint32_t>(parsed))) {
+        *out = static_cast<uint32_t>(parsed);
+        return EnvBatch::Ok;
+    }
+    return EnvBatch::Bad;
+}
+
+// True when the flag, config, or env named a size. Otherwise the launch
+// stays on the automatic 131072 cap and one buffer.
+bool explicit_batch(uint32_t* requested) {
+    if (batch_allowed(g_batch_cap)) {
+        *requested = g_batch_cap;
+        return true;
+    }
+    uint32_t named = 0;
+    if (read_env_batch(&named) == EnvBatch::Ok) {
+        *requested = named;
+        return true;
+    }
+    *requested = kMaxStep;
+    return false;
+}
+
+// Largest nonce count for one launch. A set cap still shrinks to the
+// scratch that was actually allocated.
+uint32_t batch_cap() {
+    uint32_t requested = kMaxStep;
+    if (explicit_batch(&requested)) {
+        return requested;
+    }
+    uint32_t ignored = 0;
+    if (read_env_batch(&ignored) == EnvBatch::Bad) {
+        const char* text = std::getenv("VAIM_OPENCL_BATCH");
+        vaim_logf(VAIM_LOG_WARN, "gpu", "OpenCL batch %s is unknown; using %u", text != nullptr ? text : "",
+                  kMaxStep);
+    }
+    return kMaxStep;
+}
+
+bool bench_requested() {
+    if (g_bench_override == 0) {
+        return false;
+    }
+    if (g_bench_override > 0) {
+        return true;
+    }
+    return std::getenv("VAIM_OPENCL_BENCH") != nullptr;
+}
+
+bool line_has(const char* lower, size_t m, const char* key) {
+    size_t kn = 0;
+    while (key[kn] != 0) {
+        kn += 1;
+    }
+    if (kn == 0 || m < kn) {
+        return false;
+    }
+    for (size_t i = 0; i + kn <= m; ++i) {
+        size_t k = 0;
+        while (k < kn && lower[i + k] == key[k]) {
+            k += 1;
+        }
+        if (k == kn) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Register lines, and spill lines that are not the zero-spill report.
+bool line_mentions_resources(const char* line, size_t n) {
+    char lower[200];
+    size_t m = n < sizeof(lower) - 1 ? n : sizeof(lower) - 1;
+    for (size_t i = 0; i < m; ++i) {
+        char c = line[i];
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+        lower[i] = c;
+    }
+    lower[m] = 0;
+    if (line_has(lower, m, "used") && line_has(lower, m, "regist")) {
+        return true;
+    }
+    return line_has(lower, m, "spill") && !line_has(lower, m, "0 bytes spill");
+}
+
+void note_ptxas(cl_program program, cl_device_id device, int list_index) {
+    if (!g.clGetProgramBuildInfo || program == nullptr) {
+        return;
+    }
+    size_t len = 0;
+    if (g.clGetProgramBuildInfo(program, device, CL_PROGRAM_BUILD_LOG, 0, nullptr, &len) != CL_SUCCESS || len == 0 ||
+        len >= (1u << 22)) {
+        return;
+    }
+    std::vector<char> full(len + 1, '\0');
+    if (g.clGetProgramBuildInfo(program, device, CL_PROGRAM_BUILD_LOG, len, full.data(), nullptr) != CL_SUCCESS) {
+        return;
+    }
+    full[len] = 0;
+    int logged = 0;
+    const char* cursor = full.data();
+    while (*cursor != 0 && logged < 16) {
+        const char* end = cursor;
+        while (*end != 0 && *end != '\n' && *end != '\r') {
+            end += 1;
+        }
+        const size_t n = static_cast<size_t>(end - cursor);
+        if (n > 0 && line_mentions_resources(cursor, n)) {
+            char line[180];
+            size_t copy = n < sizeof(line) - 1 ? n : sizeof(line) - 1;
+            for (size_t i = 0; i < copy; ++i) {
+                char c = cursor[i];
+                if (c == '\t') {
+                    c = ' ';
+                }
+                line[i] = c;
+            }
+            line[copy] = 0;
+            vaim_logf(VAIM_LOG_INFO, "gpu", "OpenCL build index=%d %s", list_index, line);
+            logged += 1;
+        }
+        cursor = end;
+        while (*cursor == '\n' || *cursor == '\r') {
+            cursor += 1;
+        }
+    }
+}
+
+void note_kernel_resources(const Slot& s, cl_device_id device, int list_index) {
+    if (g.clGetKernelWorkGroupInfo == nullptr) {
+        return;
+    }
+    for (int i = 0; i < kKernelCount; ++i) {
+        if (s.kernels[i] == nullptr) {
+            continue;
+        }
+        cl_ulong local_bytes = 0;
+        cl_ulong private_bytes = 0;
+        const cl_int local_err = g.clGetKernelWorkGroupInfo(
+            s.kernels[i], device, CL_KERNEL_LOCAL_MEM_SIZE, sizeof(local_bytes), &local_bytes, nullptr);
+        const cl_int private_err = g.clGetKernelWorkGroupInfo(
+            s.kernels[i], device, CL_KERNEL_PRIVATE_MEM_SIZE, sizeof(private_bytes), &private_bytes, nullptr);
+        if (local_err != CL_SUCCESS && private_err != CL_SUCCESS) {
+            continue;
+        }
+        vaim_logf(VAIM_LOG_INFO, "gpu", "OpenCL resources kernel=%s index=%d local_bytes=%llu private_bytes=%llu",
+                  kOpenClKernels[i].symbol, list_index, static_cast<unsigned long long>(local_err == CL_SUCCESS ? local_bytes : 0),
+                  static_cast<unsigned long long>(private_err == CL_SUCCESS ? private_bytes : 0));
+    }
+}
+
+bool create_kernels(Slot& s, cl_device_id device, int list_index) {
+    if (g.clGetKernelWorkGroupInfo == nullptr) {
+        set_fail("OpenCL work-group size was not read");
+        vaim_logf(VAIM_LOG_WARN, "gpu", "OpenCL work-group size was not read index=%d; skipping it", list_index);
+        return false;
+    }
+    for (int i = 0; i < kKernelCount; ++i) {
+        cl_int err = CL_SUCCESS;
+        s.kernels[i] = g.clCreateKernel(s.program, kOpenClKernels[i].symbol, &err);
+        if (!s.kernels[i] || err != CL_SUCCESS) {
+            set_fail("OpenCL kernel is missing");
+            vaim_logf(VAIM_LOG_WARN, "gpu", "OpenCL kernel %s is missing index=%d code=%d; skipping it",
+                      kOpenClKernels[i].symbol, list_index, int(err));
+            return false;
+        }
+        size_t max_wg = 0;
+        size_t pref = 0;
+        const cl_int max_err = g.clGetKernelWorkGroupInfo(
+            s.kernels[i], device, CL_KERNEL_WORK_GROUP_SIZE, sizeof(max_wg), &max_wg, nullptr);
+        const cl_int pref_err = g.clGetKernelWorkGroupInfo(
+            s.kernels[i], device, CL_KERNEL_PREFERRED_WORK_GROUP_SIZE_MULTIPLE, sizeof(pref), &pref, nullptr);
+        if (max_err != CL_SUCCESS || pref_err != CL_SUCCESS) {
+            const cl_int shown = max_err != CL_SUCCESS ? max_err : pref_err;
+            set_fail("OpenCL work-group size was not read");
+            vaim_logf(VAIM_LOG_WARN, "gpu", "OpenCL work-group size was not read index=%d code=%d; skipping it",
+                      list_index, int(shown));
+            return false;
+        }
+        s.locals[i] = vaim_opencl_local_size(max_wg, pref);
+        // The sparse kernel uses a 128-wide group and a dirty-lane mask for that width.
+        if (i == kKernelSparse && max_wg >= 128 && (pref <= 1 || (128 % pref) == 0)) {
+            s.locals[i] = 128;
+        }
+    }
+    return true;
+}
+
 bool open_device(Slot& s, const ListedGpu& gpu, int list_index) {
     release_slot(s);
     std::snprintf(s.name, sizeof(s.name), "%s", gpu.name);
     std::snprintf(s.pci, sizeof(s.pci), "%s", gpu.pci);
+    std::snprintf(s.platform, sizeof(s.platform), "%s", gpu.platform_name);
     s.list_index = list_index;
     s.device = gpu.device;
     cl_int err = CL_SUCCESS;
@@ -838,9 +1256,15 @@ bool open_device(Slot& s, const ListedGpu& gpu, int list_index) {
     char device_line[768];
     vaim_format_opencl_device_line(device_line, sizeof(device_line), list_index, platform_name, s.name, driver);
     vaim_logf(VAIM_LOG_INFO, "gpu", "%s", device_line);
+    char vendor[128] = {};
+    if (g.clGetDeviceInfo != nullptr) {
+        g.clGetDeviceInfo(chosen, CL_DEVICE_VENDOR, sizeof(vendor) - 1, vendor, nullptr);
+        vendor[sizeof(vendor) - 1] = 0;
+    }
     BuildCall call;
     call.program = s.program;
     call.device = chosen;
+    call.nvidia = (text_has_nvidia(platform_name) || text_has_nvidia(vendor)) ? 1 : 0;
     BuildNote note;
     note.index = list_index;
     err = vaim_watch_work(run_cl_build, &call, build_was_interrupted, exit_during_build, log_build_progress, &note,
@@ -850,60 +1274,20 @@ bool open_device(Slot& s, const ListedGpu& gpu, int list_index) {
         release_slot(s);
         return false;
     }
-    s.kernel = g.clCreateKernel(s.program, "vaim_verus_hash", &err);
-    if (!s.kernel || err != CL_SUCCESS) {
-        set_fail("OpenCL kernel is missing");
-        vaim_logf(VAIM_LOG_WARN, "gpu", "OpenCL kernel is missing index=%d code=%d; skipping it", list_index, int(err));
+    if (!create_kernels(s, chosen, list_index)) {
         release_slot(s);
         return false;
     }
-    size_t max_wg = 0;
-    size_t pref = 0;
-    if (g.clGetKernelWorkGroupInfo == nullptr) {
-        set_fail("OpenCL work-group size was not read");
-        vaim_logf(VAIM_LOG_WARN, "gpu", "OpenCL work-group size was not read index=%d; skipping it", list_index);
-        release_slot(s);
-        return false;
-    }
-    const cl_int max_err =
-        g.clGetKernelWorkGroupInfo(s.kernel, chosen, CL_KERNEL_WORK_GROUP_SIZE, sizeof(max_wg), &max_wg, nullptr);
-    const cl_int pref_err = g.clGetKernelWorkGroupInfo(
-        s.kernel, chosen, CL_KERNEL_PREFERRED_WORK_GROUP_SIZE_MULTIPLE, sizeof(pref), &pref, nullptr);
-    if (max_err != CL_SUCCESS || pref_err != CL_SUCCESS) {
-        const cl_int shown = max_err != CL_SUCCESS ? max_err : pref_err;
-        set_fail("OpenCL work-group size was not read");
-        vaim_logf(VAIM_LOG_WARN, "gpu", "OpenCL work-group size was not read index=%d code=%d; skipping it",
-                  list_index, int(shown));
-        release_slot(s);
-        return false;
-    }
-    // Eight warps of 32. A partial warp takes the solo path instead of racing.
-    s.local = vaim_opencl_local_size(max_wg, pref);
+    note_ptxas(s.program, chosen, list_index);
+    note_kernel_resources(s, chosen, list_index);
 
     build_tables();
     s.block_mem = g.clCreateBuffer(s.ctx, CL_MEM_READ_ONLY, 64, nullptr, &err);
     s.key_mem = g.clCreateBuffer(s.ctx, CL_MEM_READ_ONLY, kKeyBytes, nullptr, &err);
-    uint32_t batch = choose_batch(chosen);
-    if (batch == 0) {
-        set_fail("OpenCL device memory size was not read");
-        vaim_logf(VAIM_LOG_WARN, "gpu", "OpenCL device memory size was not read index=%d; skipping it", list_index);
+    if (!alloc_scratch(s, chosen, list_index)) {
         release_slot(s);
         return false;
     }
-    s.scratch = nullptr;
-    while (batch >= kInitialStep) {
-        err = CL_SUCCESS;
-        s.scratch = g.clCreateBuffer(s.ctx, CL_MEM_READ_WRITE, static_cast<size_t>(batch) * kKeyBytes, nullptr, &err);
-        if (s.scratch && err == CL_SUCCESS) {
-            break;
-        }
-        s.scratch = nullptr;
-        if (batch == kInitialStep) {
-            break;
-        }
-        batch >>= 1;
-    }
-    s.scratch_n = s.scratch ? batch : 0;
     s.tables = g.clCreateBuffer(s.ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, sizeof(g_tables), g_tables, &err);
     s.hits = g.clCreateBuffer(s.ctx, CL_MEM_READ_WRITE, (2u + kHitCap) * sizeof(uint32_t), nullptr, &err);
     s.limbs = g.clCreateBuffer(s.ctx, CL_MEM_READ_WRITE, kLimbCap * sizeof(uint64_t), nullptr, &err);
@@ -924,7 +1308,7 @@ bool set_arg_mem(cl_kernel kernel, cl_uint index, cl_mem mem) {
 }
 
 bool launch(Slot& s, uint64_t start_nonce, uint32_t count, uint32_t mode) {
-    if (!s.kernel || !s.have_job || count == 0 || s.counter_at > 44) {
+    if (!s.kernel || !s.have_job || count == 0 || s.counter_at > 44 || s.scratch == nullptr) {
         return false;
     }
     if (count > s.scratch_n) {
@@ -967,11 +1351,15 @@ bool launch(Slot& s, uint64_t start_nonce, uint32_t count, uint32_t mode) {
         global = ((static_cast<size_t>(count) + local - 1) / local) * local;
     }
     cl_int err = g.clEnqueueNDRangeKernel(s.queue, s.kernel, 1, nullptr, &global, &local, 0, nullptr, nullptr);
-    if (err != CL_SUCCESS && local != 1) {
+    // Single may run one work-item wide. Lanes returns before hashing at
+    // that size, and sparse requires 128. The kernel stays the one chosen
+    // when the device was opened.
+    if (err != CL_SUCCESS && s.kernel_pick == kKernelSingle && local != 1) {
         vaim_logf(VAIM_LOG_WARN, "gpu",
                   "OpenCL launch failed code=%d index=%d; falling back to local=1", int(err), s.list_index);
         local = 1;
         s.local = 1;
+        s.locals[kKernelSingle] = 1;
         global = count;
         err = g.clEnqueueNDRangeKernel(s.queue, s.kernel, 1, nullptr, &global, &local, 0, nullptr, nullptr);
     }
@@ -1027,12 +1415,401 @@ uint64_t cpu_limb(VaimHasher* hasher, uint32_t nonce) {
     return limb;
 }
 
-bool limb_check(Slot& s) {
+enum class LimbResult { Ok, Unavailable, Mismatch, Fatal };
+
+// Lanes needs a whole number of 32-wide warps. Sparse is the 128-wide mask.
+// Single runs at the clamped local size.
+bool kernel_size_ok(const Slot& s, int pick) {
+    const size_t local = s.locals[pick];
+    if (pick == kKernelLanes) {
+        return vaim_opencl_cooperative(static_cast<unsigned>(local)) != 0;
+    }
+    if (pick == kKernelSparse) {
+        return local == 128;
+    }
+    return local >= 1;
+}
+
+LimbResult limb_check(Slot& s) {
+    LimbResult result = LimbResult::Fatal;
     vaim_hash_init();
     VaimHasher* hasher = vaim_hasher_new();
     if (!hasher) {
         set_fail("CPU hasher allocation failed");
+    } else {
+        uint8_t block[1487];
+        for (size_t i = 0; i < sizeof(block); ++i) {
+            block[i] = static_cast<uint8_t>(i * 17u + 3u);
+        }
+        if (!vaim_hasher_prepare(hasher, block, sizeof(block))) {
+            set_fail("CPU prepare failed");
+        } else {
+            result = LimbResult::Ok;
+            const uint32_t version = 9u;
+            const uint32_t offsets[3] = {32u, 36u, 44u};
+            for (uint32_t offset : offsets) {
+                vaim_hasher_set_counter_at(hasher, offset);
+                uint8_t image[64];
+                uint8_t key[kKeyBytes];
+                uint32_t at = 0;
+                if (!vaim_hasher_export_job(hasher, image, key, &at) || !upload_job(s, image, key, at, 0)) {
+                    set_fail("job upload failed during the limb check");
+                    result = LimbResult::Fatal;
+                    break;
+                }
+                uint64_t got[4] = {};
+                if (!read_values(s, 0, 4, 2, got)) {
+                    result = LimbResult::Unavailable;
+                    break;
+                }
+                for (uint32_t n = 0; n < 4; ++n) {
+                    const uint64_t cpu = vaim_hasher_intermediate(hasher, n);
+                    if (got[n] != cpu) {
+                        char buf[320];
+                        std::snprintf(buf, sizeof(buf),
+                                      "version=%u offset=%u nonce=%u stage=intermediate gpu=%016llx cpu=%016llx",
+                                      version, offset, n, static_cast<unsigned long long>(got[n]),
+                                      static_cast<unsigned long long>(cpu));
+                        set_fail(buf);
+                        vaim_logf(VAIM_LOG_WARN, "gpu", "GPU hash does not match the CPU (%s)", buf);
+                        result = LimbResult::Mismatch;
+                        break;
+                    }
+                }
+                if (result != LimbResult::Ok) {
+                    break;
+                }
+                if (!read_values(s, 0, 4, 1, got)) {
+                    result = LimbResult::Unavailable;
+                    break;
+                }
+                for (uint32_t n = 0; n < 4; ++n) {
+                    const uint64_t cpu = cpu_limb(hasher, n);
+                    if (got[n] != cpu) {
+                        char buf[320];
+                        std::snprintf(buf, sizeof(buf),
+                                      "version=%u offset=%u nonce=%u stage=final gpu=%016llx cpu=%016llx", version,
+                                      offset, n, static_cast<unsigned long long>(got[n]),
+                                      static_cast<unsigned long long>(cpu));
+                        set_fail(buf);
+                        vaim_logf(VAIM_LOG_WARN, "gpu", "GPU hash does not match the CPU (%s)", buf);
+                        result = LimbResult::Mismatch;
+                        break;
+                    }
+                }
+                if (result != LimbResult::Ok) {
+                    break;
+                }
+            }
+        }
+        vaim_hasher_free(hasher);
+    }
+    s.have_job = 0;
+    return result;
+}
+
+void use_kernel(Slot& s, int pick) {
+    s.kernel_pick = pick;
+    s.kernel = s.kernels[pick];
+    s.local = s.locals[pick];
+}
+
+// Limb-check every kernel that can launch. A numeric mismatch closes the device.
+bool limb_check_kernels(Slot& s) {
+    for (int i = 0; i < kKernelCount; ++i) {
+        s.kernel_ok[i] = 0;
+        if (!kernel_size_ok(s, i)) {
+            continue;
+        }
+        use_kernel(s, i);
+        const LimbResult result = limb_check(s);
+        if (result == LimbResult::Ok) {
+            s.kernel_ok[i] = 1;
+            continue;
+        }
+        if (result == LimbResult::Unavailable) {
+            continue;
+        }
+        if (result == LimbResult::Mismatch) {
+            vaim_logf(VAIM_LOG_WARN, "gpu", "OpenCL kernel %s does not match the CPU", kOpenClKernels[i].symbol);
+        }
         return false;
+    }
+    return true;
+}
+
+void log_kernel(const Slot& s) {
+    vaim_logf(VAIM_LOG_INFO, "gpu", "OpenCL kernel %s index=%d local=%llu", kOpenClKernels[s.kernel_pick].symbol,
+              s.list_index, static_cast<unsigned long long>(s.local));
+}
+
+// The requested kernel mines when it matched. Otherwise single does, when single matched.
+bool select_explicit(Slot& s, int requested) {
+    const bool requested_fits = requested >= 0 && requested < kKernelCount && kernel_size_ok(s, requested);
+    int pick = -1;
+    if (requested >= 0 && requested < kKernelCount && s.kernel_ok[requested]) {
+        pick = requested;
+    } else if (s.kernel_ok[kKernelSingle]) {
+        pick = kKernelSingle;
+    }
+    if (pick < 0) {
+        set_fail_if_empty("no OpenCL kernel passed the limb check");
+        return false;
+    }
+    use_kernel(s, pick);
+    s.tune_set = 0;
+    s.tune_measured = 0;
+    set_fail(nullptr);
+    if (pick == requested) {
+        log_kernel(s);
+    } else {
+        vaim_logf(VAIM_LOG_INFO, "gpu", "OpenCL kernel %s index=%d local=%llu; %s %s", kOpenClKernels[pick].symbol,
+                  s.list_index, static_cast<unsigned long long>(s.local), kOpenClKernels[requested].symbol,
+                  requested_fits ? "did not launch" : "cannot launch");
+    }
+    return true;
+}
+
+// A candidate replaces the pick when it is at least 0.5% faster.
+// A missing baseline loses only when the candidate has a rate.
+bool faster_by_margin(double candidate, double baseline) {
+    if (!(baseline > 0.0)) {
+        return candidate > 0.0;
+    }
+    return candidate >= baseline * 1.005;
+}
+
+void probe_label(const Slot& s, char* out, size_t cap) {
+    if (out == nullptr || cap == 0) {
+        return;
+    }
+    if (s.pci[0] != 0) {
+        std::snprintf(out, cap, "pci=%s", s.pci);
+    } else if (s.name[0] != 0) {
+        std::snprintf(out, cap, "name=%s", s.name);
+    } else {
+        std::snprintf(out, cap, "index=%d", s.list_index);
+    }
+}
+
+// Scratch the device will mine with, capped and rounded down to this kernel's local size.
+uint32_t probe_count(const Slot& s) {
+    uint32_t count = s.scratch_n;
+    const uint32_t cap = batch_cap();
+    if (count > cap) {
+        count = cap;
+    }
+    const size_t local = s.local == 0 ? 1 : s.local;
+    if (local > 1) {
+        count = static_cast<uint32_t>(count / local * local);
+    }
+    return count;
+}
+
+// One share-recording launch and its blocking read. The read stays inside the timed interval.
+bool probe_once(Slot& s, uint32_t count) {
+    if (count == 0 || !launch(s, 0, count, 0)) {
+        return false;
+    }
+    uint32_t header[2] = {};
+    return g.clEnqueueReadBuffer(s.queue, s.hits, CL_TRUE, 0, sizeof(header), header, 0, nullptr, nullptr) ==
+           CL_SUCCESS;
+}
+
+bool time_one(Slot& s, int kind, const char* round, uint32_t* count_out, double* ms_out) {
+    use_kernel(s, kind);
+    const uint32_t count = probe_count(s);
+    if (count_out != nullptr) {
+        *count_out = count;
+    }
+    if (ms_out != nullptr) {
+        *ms_out = 0;
+    }
+    char who[320];
+    probe_label(s, who, sizeof(who));
+    if (count == 0) {
+        vaim_logf(VAIM_LOG_WARN, "gpu", "GPU probe %s round=%s kind=%s failed", who, round, kOpenClKernels[kind].name);
+        return false;
+    }
+    const auto started = std::chrono::steady_clock::now();
+    const bool ok = probe_once(s, count);
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    const double ms = std::chrono::duration<double, std::milli>(elapsed).count();
+    const long long us = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
+    if (!ok || !(ms > 0.0)) {
+        vaim_logf(VAIM_LOG_WARN, "gpu", "GPU probe %s round=%s kind=%s failed", who, round, kOpenClKernels[kind].name);
+        return false;
+    }
+    if (ms_out != nullptr) {
+        *ms_out = ms;
+    }
+    vaim_logf(VAIM_LOG_INFO, "gpu", "GPU probe %s round=%s kind=%s nonces=%u us=%lld", who, round,
+              kOpenClKernels[kind].name, count, us);
+    return true;
+}
+
+// One discarded warmup launch per kernel, then two counted rounds. The second round
+// reverses the order. A failed warmup or counted launch drops that kernel.
+bool time_kernels(Slot& s) {
+    struct ClearJob {
+        Slot& slot;
+        ~ClearJob() { slot.have_job = 0; }
+    } clear_job{s};
+    for (double& rate : s.tune_rates) {
+        rate = 0;
+    }
+    vaim_hash_init();
+    VaimHasher* hasher = vaim_hasher_new();
+    if (hasher == nullptr) {
+        return false;
+    }
+    uint8_t block[1487];
+    for (size_t i = 0; i < sizeof(block); ++i) {
+        block[i] = static_cast<uint8_t>(i * 17u + 3u);
+    }
+    uint8_t image[64];
+    uint8_t key[kKeyBytes];
+    uint32_t at = 0;
+    const bool uploaded = vaim_hasher_prepare(hasher, block, sizeof(block)) &&
+                          vaim_hasher_export_job(hasher, image, key, &at) && upload_job(s, image, key, at, 0);
+    vaim_hasher_free(hasher);
+    if (!uploaded) {
+        return false;
+    }
+    int dead[kKernelCount] = {};
+    for (int kind = 0; kind < kKernelCount; ++kind) {
+        if (!s.kernel_ok[kind]) {
+            dead[kind] = 1;
+            continue;
+        }
+        uint32_t count = 0;
+        double ms = 0;
+        if (!time_one(s, kind, "warmup", &count, &ms)) {
+            dead[kind] = 1;
+        }
+    }
+    double nonces[kKernelCount] = {};
+    double millis[kKernelCount] = {};
+    int rounds_ok[kKernelCount] = {};
+    for (int round = 0; round < 2; ++round) {
+        int seq[kKernelCount];
+        int n = 0;
+        for (int kind = 0; kind < kKernelCount; ++kind) {
+            if (dead[kind] == 0) {
+                seq[n++] = kind;
+            }
+        }
+        if (round == 1) {
+            for (int i = 0; i < n / 2; ++i) {
+                const int tmp = seq[i];
+                seq[i] = seq[n - 1 - i];
+                seq[n - 1 - i] = tmp;
+            }
+        }
+        char round_text[8];
+        std::snprintf(round_text, sizeof(round_text), "%d", round);
+        for (int i = 0; i < n; ++i) {
+            const int kind = seq[i];
+            uint32_t count = 0;
+            double ms = 0;
+            if (!time_one(s, kind, round_text, &count, &ms)) {
+                dead[kind] = 1;
+                continue;
+            }
+            nonces[kind] += static_cast<double>(count);
+            millis[kind] += ms;
+            rounds_ok[kind] += 1;
+        }
+    }
+    bool any = false;
+    for (int kind = 0; kind < kKernelCount; ++kind) {
+        if (dead[kind] != 0 || rounds_ok[kind] != 2 || !(millis[kind] > 0.0)) {
+            s.tune_rates[kind] = 0;
+            continue;
+        }
+        s.tune_rates[kind] = nonces[kind] / millis[kind] / 1000.0;
+        any = true;
+    }
+    return any;
+}
+
+// Start from lanes. single, then sparse, replaces the pick when it is at least 0.5% faster.
+// When lanes has no rate, the baseline is the first timed kernel in table order.
+int pick_fastest(const Slot& s) {
+    int pick = -1;
+    double best = 0;
+    if (s.tune_rates[kKernelLanes] > 0.0) {
+        pick = kKernelLanes;
+        best = s.tune_rates[kKernelLanes];
+    } else {
+        for (int kind = 0; kind < kKernelCount; ++kind) {
+            if (s.tune_rates[kind] > 0.0) {
+                pick = kind;
+                best = s.tune_rates[kind];
+                break;
+            }
+        }
+    }
+    if (pick < 0) {
+        return -1;
+    }
+    const int consider[2] = {kKernelSingle, kKernelSparse};
+    for (int kind : consider) {
+        if (faster_by_margin(s.tune_rates[kind], best)) {
+            pick = kind;
+            best = s.tune_rates[kind];
+        }
+    }
+    return pick;
+}
+
+// A saved kernel is kept when it still matches. Otherwise the kernels that matched are timed.
+bool select_auto(Slot& s, int saved) {
+    if (saved >= 0 && s.kernel_ok[saved]) {
+        use_kernel(s, saved);
+        s.tune_set = 1;
+        s.tune_measured = 0;
+        s.tune_mode = saved;
+        set_fail(nullptr);
+        log_kernel(s);
+        return true;
+    }
+    if (!time_kernels(s)) {
+        set_fail_if_empty("no OpenCL kernel passed the limb check");
+        return false;
+    }
+    const int pick = pick_fastest(s);
+    if (pick < 0) {
+        set_fail_if_empty("no OpenCL kernel passed the limb check");
+        return false;
+    }
+    use_kernel(s, pick);
+    s.tune_set = 1;
+    s.tune_measured = 1;
+    s.tune_mode = pick;
+    set_fail(nullptr);
+    log_kernel(s);
+    return true;
+}
+
+bool select_kernel(Slot& s) {
+    if (!limb_check_kernels(s)) {
+        return false;
+    }
+    if (mode_is_explicit()) {
+        return select_explicit(s, explicit_mode());
+    }
+    return select_auto(s, saved_mode(s.list_index));
+}
+
+void bench_kernels(Slot& s) {
+    if (!bench_requested()) {
+        return;
+    }
+    vaim_hash_init();
+    VaimHasher* hasher = vaim_hasher_new();
+    if (!hasher) {
+        return;
     }
     uint8_t block[1487];
     for (size_t i = 0; i < sizeof(block); ++i) {
@@ -1040,82 +1817,87 @@ bool limb_check(Slot& s) {
     }
     if (!vaim_hasher_prepare(hasher, block, sizeof(block))) {
         vaim_hasher_free(hasher);
-        set_fail("CPU prepare failed");
-        return false;
+        return;
     }
-    const uint32_t version = 9u;
-    const uint32_t offsets[3] = {32u, 36u, 44u};
-    bool ok = true;
-    for (uint32_t offset : offsets) {
-        vaim_hasher_set_counter_at(hasher, offset);
-        uint8_t image[64];
-        uint8_t key[kKeyBytes];
-        uint32_t at = 0;
-        if (!vaim_hasher_export_job(hasher, image, key, &at) ||
-            !upload_job(s, image, key, at, 0)) {
-            ok = false;
-            set_fail("job upload failed during the limb check");
-            break;
+    uint8_t image[64];
+    uint8_t key[kKeyBytes];
+    uint32_t at = 0;
+    if (!vaim_hasher_export_job(hasher, image, key, &at)) {
+        vaim_hasher_free(hasher);
+        return;
+    }
+    const int saved = s.kernel_pick;
+    for (int i = 0; i < kKernelCount; ++i) {
+        if (!s.kernel_ok[i]) {
+            vaim_logf(VAIM_LOG_INFO, "gpu", "OpenCL bench skipped kernel=%s", kOpenClKernels[i].symbol);
+            continue;
         }
-        uint64_t got[4] = {};
-        if (!read_values(s, 0, 4, 2, got)) {
-            ok = false;
-            break;
+        use_kernel(s, i);
+        if (!upload_job(s, image, key, at, 0)) {
+            vaim_logf(VAIM_LOG_WARN, "gpu", "OpenCL bench upload failed kernel=%s", kOpenClKernels[i].symbol);
+            continue;
         }
-        for (uint32_t n = 0; n < 4; ++n) {
-            const uint64_t cpu = vaim_hasher_intermediate(hasher, n);
-            if (got[n] != cpu) {
-                char buf[320];
-                std::snprintf(buf, sizeof(buf),
-                              "version=%u offset=%u nonce=%u stage=intermediate gpu=%016llx cpu=%016llx",
-                              version, offset, n, static_cast<unsigned long long>(got[n]),
-                              static_cast<unsigned long long>(cpu));
-                set_fail(buf);
-                vaim_logf(VAIM_LOG_WARN, "gpu",
-                          "GPU hash does not match the CPU (%s)", buf);
-                ok = false;
+        uint32_t count = s.scratch_n;
+        const uint32_t cap = batch_cap();
+        if (count > cap) {
+            count = cap;
+        }
+        const size_t local = s.local == 0 ? 1 : s.local;
+        if (local > 1) {
+            count = static_cast<uint32_t>(count / local * local);
+        }
+        if (count == 0) {
+            continue;
+        }
+        const auto started = std::chrono::steady_clock::now();
+        constexpr int kRounds = 3;
+        bool ran = true;
+        for (int round = 0; round < kRounds; ++round) {
+            if (!launch(s, 0, count, 0)) {
+                ran = false;
                 break;
             }
         }
-        if (!ok) {
-            break;
+        uint32_t header[2] = {};
+        if (ran &&
+            g.clEnqueueReadBuffer(s.queue, s.hits, CL_TRUE, 0, sizeof(header), header, 0, nullptr, nullptr) !=
+                CL_SUCCESS) {
+            ran = false;
         }
-        if (!read_values(s, 0, 4, 1, got)) {
-            ok = false;
-            break;
+        const auto elapsed = std::chrono::steady_clock::now() - started;
+        const double ms = std::chrono::duration<double, std::milli>(elapsed).count();
+        if (!ran || !(ms > 0.0)) {
+            vaim_logf(VAIM_LOG_WARN, "gpu", "OpenCL bench failed kernel=%s", kOpenClKernels[i].symbol);
+            continue;
         }
-        for (uint32_t n = 0; n < 4; ++n) {
-            const uint64_t cpu = cpu_limb(hasher, n);
-            if (got[n] != cpu) {
-                char buf[320];
-                std::snprintf(buf, sizeof(buf),
-                              "version=%u offset=%u nonce=%u stage=final gpu=%016llx cpu=%016llx", version,
-                              offset, n, static_cast<unsigned long long>(got[n]),
-                              static_cast<unsigned long long>(cpu));
-                set_fail(buf);
-                vaim_logf(VAIM_LOG_WARN, "gpu",
-                          "GPU hash does not match the CPU (%s)", buf);
-                ok = false;
-                break;
-            }
-        }
-        if (!ok) {
-            break;
-        }
+        const double nonces = static_cast<double>(count) * kRounds;
+        const double rate = nonces / ms / 1000.0;
+        vaim_logf(VAIM_LOG_INFO, "gpu",
+                  "OpenCL bench kernel=%s local=%llu count=%u rounds=%d ms=%.3f rate_mhs=%.3f", kOpenClKernels[i].symbol,
+                  static_cast<unsigned long long>(s.local), count, kRounds, ms, rate);
     }
-    vaim_hasher_free(hasher);
+    use_kernel(s, saved);
     s.have_job = 0;
-    return ok;
+    vaim_hasher_free(hasher);
 }
 
-void tune(Slot& s, uint32_t done, int64_t ms) {
-    if (done == 0 || ms <= 0 || s.step == 0) {
+// `ms` is fractional. A fast kernel finishes 2048 nonces in well under one
+// millisecond, and truncating that to a whole millisecond froze the step.
+void tune(Slot& s, uint32_t done, double ms) {
+    if (done == 0 || !(ms > 0.0) || s.step == 0) {
         return;
     }
     if (done < s.step / 2) {
         return;
     }
-    uint64_t scaled = static_cast<uint64_t>(done) * kStepTargetMs / static_cast<uint64_t>(ms);
+    const double grown = static_cast<double>(done) * static_cast<double>(kStepTargetMs) / ms;
+    uint64_t scaled = 0;
+    const uint32_t cap = batch_cap();
+    if (grown >= static_cast<double>(cap)) {
+        scaled = cap;
+    } else if (grown > 0.0) {
+        scaled = static_cast<uint64_t>(grown);
+    }
     uint32_t lo = s.step / 4;
     if (lo < kMinStep) {
         lo = kMinStep;
@@ -1124,8 +1906,8 @@ void tune(Slot& s, uint32_t done, int64_t ms) {
     if (hi > s.scratch_n) {
         hi = s.scratch_n;
     }
-    if (hi > kMaxStep) {
-        hi = kMaxStep;
+    if (hi > cap) {
+        hi = cap;
     }
     if (scaled < lo) {
         scaled = lo;
@@ -1136,8 +1918,7 @@ void tune(Slot& s, uint32_t done, int64_t ms) {
     s.step = static_cast<uint32_t>(scaled);
 }
 
-// One line per open, after the step stops moving. The tuner still uses whole
-// milliseconds. This line keeps the fractional time.
+// One line per open, after the step stops moving.
 void note_hash_step(Slot& s, uint32_t launched, uint32_t nonces, double ms) {
     if (s.hash_logged || !(ms > 0.0) || launched == 0 || nonces == 0 || nonces < launched / 2) {
         return;
@@ -1160,8 +1941,9 @@ void note_hash_step(Slot& s, uint32_t launched, uint32_t nonces, double ms) {
               nonces, ms, rate_mhs);
 }
 
-// Private keys for one batch. Stay inside one allocation and a quarter of
-// the device. A device that does not report a size uses 8192.
+// Largest nonce count that fits in one scratch buffer. An explicit size may
+// use the driver's allocation limit. The automatic path stays inside a
+// quarter of the device. A device that does not report a size uses 8192.
 uint32_t choose_batch(cl_device_id device) {
     cl_ulong global_mem = 0;
     cl_ulong max_alloc = 0;
@@ -1175,8 +1957,10 @@ uint32_t choose_batch(cl_device_id device) {
     if (mem_err != CL_SUCCESS || alloc_err != CL_SUCCESS) {
         return 0;
     }
+    uint32_t requested = kMaxStep;
+    const bool extra = explicit_batch(&requested);
     cl_ulong budget = max_alloc;
-    if (global_mem != 0) {
+    if (!extra && global_mem != 0) {
         const cl_ulong quarter = global_mem / 4;
         if (budget == 0 || quarter < budget) {
             budget = quarter;
@@ -1185,11 +1969,51 @@ uint32_t choose_batch(cl_device_id device) {
     if (budget == 0) {
         return 8192u;
     }
-    uint32_t n = kMaxStep;
-    while (n > kInitialStep && static_cast<cl_ulong>(n) * kKeyBytes > budget) {
+    uint32_t n = batch_cap();
+    while (n > kInitialStep && static_cast<cl_ulong>(n) * kScratchBytes > budget) {
         n >>= 1;
     }
     return n;
+}
+
+// One scratch buffer. An explicit size above one allocation steps down
+// until clCreateBuffer accepts it.
+bool alloc_scratch(Slot& s, cl_device_id device, int list_index) {
+    s.scratch = nullptr;
+    s.scratch_n = 0;
+    uint32_t n = choose_batch(device);
+    if (n == 0) {
+        set_fail("OpenCL device memory size was not read");
+        vaim_logf(VAIM_LOG_WARN, "gpu", "OpenCL device memory size was not read index=%d; skipping it", list_index);
+        return false;
+    }
+    cl_int err = CL_SUCCESS;
+    while (n >= kInitialStep) {
+        err = CL_SUCCESS;
+        cl_mem buf = g.clCreateBuffer(s.ctx, CL_MEM_READ_WRITE, static_cast<size_t>(n) * kScratchBytes, nullptr, &err);
+        if (buf != nullptr && err == CL_SUCCESS) {
+            s.scratch = buf;
+            break;
+        }
+        if (buf != nullptr) {
+            g.clReleaseMemObject(buf);
+        }
+        if (n == kInitialStep) {
+            break;
+        }
+        n >>= 1;
+    }
+    if (s.scratch == nullptr) {
+        set_fail("OpenCL buffers failed");
+        vaim_logf(VAIM_LOG_WARN, "gpu", "OpenCL buffers failed index=%d; skipping it", list_index);
+        return false;
+    }
+    s.scratch_n = n;
+    uint32_t requested = kMaxStep;
+    explicit_batch(&requested);
+    vaim_logf(VAIM_LOG_INFO, "gpu", "OpenCL scratch index=%d requested=%u nonces=%u", list_index, requested,
+              s.scratch_n);
+    return true;
 }
 
 bool write_lines(char* lines, size_t len) {
@@ -1249,6 +2073,84 @@ void vaim_gpu_set_platform(const char* name) {
     }
 }
 
+void vaim_gpu_set_mode(const char* name) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    if (name == nullptr || name[0] == 0) {
+        g_mode_override = -1;
+        return;
+    }
+    const int named = kernel_named(name);
+    if (named < 0) {
+        vaim_logf(VAIM_LOG_WARN, "gpu", "OpenCL mode %s is unknown; using lanes", name);
+        g_mode_override = kKernelLanes;
+        return;
+    }
+    g_mode_override = named;
+}
+
+void vaim_gpu_set_device_mode(uint32_t index, int mode) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    if (index >= static_cast<uint32_t>(kMaxListed)) {
+        return;
+    }
+    if (mode >= 0 && mode < kKernelCount) {
+        g_device_mode.values[index] = mode;
+    } else {
+        g_device_mode.values[index] = -1;
+    }
+}
+
+int vaim_gpu_tune_result(int slot, int* mode_out, double* rates, int rate_n, int* measured, char* platform,
+                         size_t platform_len) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    Slot* s = slot_at(slot);
+    if (s == nullptr) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> slot_lock(s->mu);
+    if (s->ready != 1 || s->tune_set != 1) {
+        return 0;
+    }
+    if (mode_out != nullptr) {
+        *mode_out = s->tune_mode;
+    }
+    if (rates != nullptr && rate_n > 0) {
+        const int n = rate_n < kKernelCount ? rate_n : kKernelCount;
+        for (int i = 0; i < n; ++i) {
+            rates[i] = s->tune_rates[i];
+        }
+        for (int i = n; i < rate_n; ++i) {
+            rates[i] = 0;
+        }
+    }
+    if (measured != nullptr) {
+        *measured = s->tune_measured;
+    }
+    if (platform != nullptr && platform_len > 0) {
+        std::snprintf(platform, platform_len, "%s", s->platform);
+    }
+    return 1;
+}
+
+void vaim_gpu_set_bench(int on) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    if (on < 0) {
+        g_bench_override = -1;
+    } else {
+        g_bench_override = on ? 1 : 0;
+    }
+}
+
+void vaim_gpu_set_batch(uint32_t nonces) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    if (nonces == 0 || batch_allowed(nonces)) {
+        g_batch_cap = nonces;
+        return;
+    }
+    vaim_logf(VAIM_LOG_WARN, "gpu", "OpenCL batch %u is unknown; using %u", nonces, kMaxStep);
+    g_batch_cap = 0;
+}
+
 int vaim_gpu_check_message(char* out, size_t len) {
     std::lock_guard<std::mutex> lock(g_mu);
     return copy_fail(out, len);
@@ -1275,6 +2177,10 @@ int vaim_gpu_list(char* lines, size_t len) {
 
 int vaim_gpu_open(const uint32_t* indexes, uint32_t count, char* lines, size_t len) {
     std::lock_guard<std::mutex> lock(g_mu);
+    // Rust sets per-device modes before this call. Drop them on every return.
+    struct ClearDeviceModes {
+        ~ClearDeviceModes() { g_device_mode.clear(); }
+    } clear_device_modes;
     set_fail(nullptr);
     for (int i = 0; i < g_nslots; ++i) {
         std::lock_guard<std::mutex> slot_lock(g_slots[i].mu);
@@ -1294,9 +2200,11 @@ int vaim_gpu_open(const uint32_t* indexes, uint32_t count, char* lines, size_t l
     uint32_t wanted_buf[kMaxSlots];
     uint32_t wanted_n = 0;
     if (!indexes || count == 0) {
-        if (g_listed_count > 0) {
-            wanted_buf[0] = 0;
-            wanted_n = 1;
+        const uint32_t listed = static_cast<uint32_t>(g_listed_count);
+        const uint32_t limit = static_cast<uint32_t>(kMaxSlots);
+        wanted_n = listed < limit ? listed : limit;
+        for (uint32_t i = 0; i < wanted_n; ++i) {
+            wanted_buf[i] = i;
         }
     } else {
         for (uint32_t i = 0; i < count && wanted_n < kMaxSlots; ++i) {
@@ -1329,10 +2237,14 @@ int vaim_gpu_open(const uint32_t* indexes, uint32_t count, char* lines, size_t l
             saw_failure = true;
             continue;
         }
-        if (!limb_check(slot)) {
+        if (!select_kernel(slot)) {
             saw_failure = true;
             release_slot(slot);
             continue;
+        }
+        // Automatic selection already timed the kernels. An explicit mode keeps the bench.
+        if (slot.tune_set != 1) {
+            bench_kernels(slot);
         }
         slot.ready = 1;
         g_nslots += 1;
@@ -1445,10 +2357,9 @@ int vaim_gpu_batch(int slot, uint64_t start_nonce, uint32_t count, void (*on_sha
             shares = n;
         }
         const auto elapsed = std::chrono::steady_clock::now() - started;
-        const int64_t clock_ms = std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count();
         const double launch_ms = std::chrono::duration<double, std::milli>(elapsed).count();
         const uint32_t launched = s->step;
-        tune(*s, count, clock_ms);
+        tune(*s, count, launch_ms);
         note_hash_step(*s, launched, count, launch_ms);
         if (done_out) {
             *done_out = count;

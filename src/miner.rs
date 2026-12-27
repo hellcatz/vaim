@@ -103,6 +103,12 @@ struct Config {
     default_wallet: bool,
     /// `--opencl-platform`. None keeps the automatic vendor-over-rusticl choice.
     opencl_platform: Option<String>,
+    /// `--opencl-mode`. None keeps `VAIM_OPENCL_MODE`. Both unset tunes each GPU.
+    opencl_mode: Option<OpenClMode>,
+    /// `--opencl-bench`. With an explicit mode, time each kernel that matched, then mine.
+    opencl_bench: bool,
+    /// `--opencl-batch`. None keeps `VAIM_OPENCL_BATCH`, which defaults to 131072.
+    opencl_batch: Option<u32>,
     /// CPU hashing thread priority, 0 (idle) through 5 (highest). 2 is the OS default.
     cpu_priority: u8,
     /// `--max-cpu-temp`. None leaves the CPU limit off.
@@ -120,8 +126,8 @@ struct Config {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum GpuPlan {
     Off,
-    /// `--gpu` with no list. The first device.
-    First,
+    /// `--gpu` with no list. Every device, up to the open limit.
+    All,
     /// Explicit 0-based indexes from `--gpu` or `-d`.
     Indexes(Vec<u32>),
 }
@@ -150,13 +156,69 @@ fn wants_detach(background: &Background, already: bool) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HashMode {
-    Lanes,
-    Stock,
     Portable,
-    Single,
+    Cpu(hash::CpuMode),
+    /// `--mode single` on a build without the AES walk. It logs single and runs stock.
+    SingleFallback,
 }
 
-const MODE_VALUES: &str = "portable, stock, lanes, or single";
+impl HashMode {
+    fn stock() -> Self {
+        Self::Cpu(hash::CpuMode::stock())
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Portable => "portable",
+            Self::SingleFallback => "single",
+            Self::Cpu(mode) => mode.name(),
+        }
+    }
+
+    fn is_portable(self) -> bool {
+        matches!(self, Self::Portable)
+    }
+
+    fn is_lanes(self) -> bool {
+        matches!(self, Self::Cpu(mode) if mode.is_lanes())
+    }
+
+    fn ignores_lanes_width(self) -> bool {
+        match self {
+            Self::SingleFallback => true,
+            Self::Cpu(mode) => mode.is_single(),
+            Self::Portable => false,
+        }
+    }
+}
+
+/// The command line value wins when its flag was present.
+fn pick<T>(set: bool, cli: T, file: T) -> T {
+    if set {
+        cli
+    } else {
+        file
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenClMode {
+    Single,
+    Lanes,
+    Sparse,
+}
+
+impl OpenClMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Single => "single",
+            Self::Lanes => "lanes",
+            Self::Sparse => "sparse",
+        }
+    }
+}
+
+const OPENCL_MODE_VALUES: &str = "single, lanes, or sparse";
 
 pub fn run_args(args: Vec<String>) -> Result<(), String> {
     match parse_args(args).map_err(|err| log::tag("config", err))? {
@@ -212,6 +274,9 @@ struct FileDefaults {
     keepalive: bool,
     background: bool,
     opencl_platform: Option<String>,
+    opencl_mode: Option<OpenClMode>,
+    opencl_bench: bool,
+    opencl_batch: Option<u32>,
     cpu_priority: Option<u8>,
     trust_pool: bool,
     proxy: Option<crate::socks::Proxy>,
@@ -237,7 +302,7 @@ impl FileDefaults {
             timeout: None,
             time_limit: None,
             shares_limit: None,
-            mode: HashMode::Stock,
+            mode: HashMode::stock(),
             mode_set: false,
             submit_stale: false,
             no_extranonce: false,
@@ -247,6 +312,9 @@ impl FileDefaults {
             keepalive: false,
             background: false,
             opencl_platform: None,
+            opencl_mode: None,
+            opencl_bench: false,
+            opencl_batch: None,
             cpu_priority: None,
             trust_pool: false,
             proxy: None,
@@ -289,7 +357,7 @@ fn parse_args(args: Vec<String>) -> Result<Cli, String> {
     let mut time_limit_set = false;
     let mut shares_limit = None;
     let mut shares_limit_set = false;
-    let mut mode = HashMode::Stock;
+    let mut mode = HashMode::stock();
     let mut mode_set = false;
     let mut retune = false;
     let mut lanes_width = None;
@@ -297,6 +365,11 @@ fn parse_args(args: Vec<String>) -> Result<Cli, String> {
     let mut list_devices = false;
     let mut opencl_platform = None;
     let mut opencl_platform_set = false;
+    let mut opencl_mode = None;
+    let mut opencl_mode_set = false;
+    let mut opencl_bench = false;
+    let mut opencl_batch = None;
+    let mut opencl_batch_set = false;
     let mut cpu_priority = crate::priority::DEFAULT;
     let mut cpu_priority_set = false;
     let mut trust_pool_set = false;
@@ -357,6 +430,12 @@ fn parse_args(args: Vec<String>) -> Result<Cli, String> {
             index += 1;
             continue;
         }
+        if name == "--opencl-bench" {
+            reject_value(&name, &inline)?;
+            opencl_bench = true;
+            index += 1;
+            continue;
+        }
         if name == "--keep-alive" {
             reject_value(&name, &inline)?;
             keepalive = true;
@@ -402,6 +481,14 @@ fn parse_args(args: Vec<String>) -> Result<Cli, String> {
             index += 1;
             continue;
         }
+        if name == "--cpu" {
+            cpu_set = true;
+            cpu_threads = match take_cpu(&args, &mut index, inline)? {
+                Some(count) => count,
+                None => default_cpu_count(),
+            };
+            continue;
+        }
         if name == "--gpu" {
             picked = take_gpu(&args, &mut index, inline)?;
             continue;
@@ -445,7 +532,7 @@ fn parse_args(args: Vec<String>) -> Result<Cli, String> {
                 password = pass;
             }
             "-a" | "--algo" => ensure_verus(&value, "Argument")?,
-            "--cpu" | "-t" | "--threads" => {
+            "-t" | "--threads" => {
                 cpu_set = true;
                 cpu_threads = check_threads(parse_threads(&value)?)?;
             }
@@ -491,6 +578,14 @@ fn parse_args(args: Vec<String>) -> Result<Cli, String> {
                 opencl_platform_set = true;
                 opencl_platform = Some(value);
             }
+            "--opencl-mode" => {
+                opencl_mode_set = true;
+                opencl_mode = Some(parse_opencl_mode(&value)?);
+            }
+            "--opencl-batch" => {
+                opencl_batch_set = true;
+                opencl_batch = Some(parse_opencl_batch(&value)?);
+            }
             "--max-cpu-temp" => {
                 max_cpu_set = true;
                 max_cpu_temp = parse_temp_c(&value, "max-cpu-temp")?;
@@ -516,11 +611,14 @@ fn parse_args(args: Vec<String>) -> Result<Cli, String> {
     if file.no_stratum {
         return Err(stratum_required());
     }
-    let opencl_platform = if opencl_platform_set {
-        opencl_platform
-    } else {
-        file.opencl_platform.clone()
-    };
+    let opencl_platform = pick(
+        opencl_platform_set,
+        opencl_platform,
+        file.opencl_platform.clone(),
+    );
+    let opencl_mode = pick(opencl_mode_set, opencl_mode, file.opencl_mode);
+    let opencl_bench = opencl_bench || file.opencl_bench;
+    let opencl_batch = pick(opencl_batch_set, opencl_batch, file.opencl_batch);
     if list_devices {
         return Ok(Cli::Devices(opencl_platform));
     }
@@ -536,7 +634,7 @@ fn parse_args(args: Vec<String>) -> Result<Cli, String> {
     };
     let gpus = match picked {
         DevicePick::List(list) => GpuPlan::Indexes(list),
-        DevicePick::Bare => GpuPlan::First,
+        DevicePick::Bare => GpuPlan::All,
         DevicePick::None => {
             if let Some(list) = file.devices {
                 GpuPlan::Indexes(list)
@@ -545,12 +643,8 @@ fn parse_args(args: Vec<String>) -> Result<Cli, String> {
             }
         }
     };
-    let control = if bind_set {
-        bind
-    } else {
-        file.api_bind.unwrap_or_default()
-    };
-    let control_allow = if allow_set { allow } else { file.api_allow };
+    let control = pick(bind_set, bind, file.api_bind.unwrap_or_default());
+    let control_allow = pick(allow_set, allow, file.api_allow);
     if let Some(bind) = control {
         if !bind.addr.is_loopback() && control_allow.is_empty() {
             return Err(log::fail(
@@ -644,45 +738,34 @@ fn parse_args(args: Vec<String>) -> Result<Cli, String> {
             "Pool URL is required; use -o stratum+tcp://wallet@host:port",
         ));
     }
-    let give_up = if retries_set {
-        retries
-    } else {
-        file.retries.unwrap_or(GiveUp::Default)
-    };
-    let pause = if retry_pause_set {
-        Some(Duration::from_secs(retry_pause))
-    } else {
-        file.retry_pause.map(Duration::from_secs)
-    };
-    let timeout = if timeout_set {
-        Some(Duration::from_secs(timeout_secs))
-    } else {
-        file.timeout.map(Duration::from_secs)
-    };
-    if !time_limit_set {
-        time_limit = file.time_limit;
-    }
-    if !shares_limit_set {
-        shares_limit = file.shares_limit;
-    }
-    let mut mode = if mode_set { mode } else { file.mode };
+    let give_up = pick(
+        retries_set,
+        retries,
+        file.retries.unwrap_or(GiveUp::Default),
+    );
+    let pause = pick(
+        retry_pause_set,
+        Some(Duration::from_secs(retry_pause)),
+        file.retry_pause.map(Duration::from_secs),
+    );
+    let timeout = pick(
+        timeout_set,
+        Some(Duration::from_secs(timeout_secs)),
+        file.timeout.map(Duration::from_secs),
+    );
+    let time_limit = pick(time_limit_set, time_limit, file.time_limit);
+    let shares_limit = pick(shares_limit_set, shares_limit, file.shares_limit);
+    let mode = pick(mode_set, mode, file.mode);
     let mode_chosen = mode_set || file.mode_set;
-    if lanes_width.is_some() && mode_chosen && mode == HashMode::Single {
-        log::warn("config", "--lanes-width is ignored with --mode single");
+    if lanes_width.is_some() && mode_chosen && mode.ignores_lanes_width() {
+        log::warn(
+            "config",
+            &format!("--lanes-width is ignored with --mode {}", mode.name()),
+        );
         lanes_width = None;
-    }
-    if !cfg!(vaim_has_lanes) && mode == HashMode::Lanes && mode_chosen {
-        return Err(log::fail("config", "Lanes is not in this build"));
     }
     if lanes_width.is_some() && !cfg!(vaim_has_lanes) {
         return Err(log::fail("config", "Lanes is not in this build"));
-    }
-    if !cfg!(vaim_has_lanes) && mode == HashMode::Lanes {
-        mode = if cfg!(vaim_has_aes) {
-            HashMode::Stock
-        } else {
-            HashMode::Portable
-        };
     }
     let background = if matches!(background, Background::Off) && file.background {
         Background::Discard
@@ -737,11 +820,14 @@ fn parse_args(args: Vec<String>) -> Result<Cli, String> {
         background,
         default_wallet,
         opencl_platform,
-        cpu_priority: if cpu_priority_set {
-            cpu_priority
-        } else {
-            file.cpu_priority.unwrap_or(crate::priority::DEFAULT)
-        },
+        opencl_mode,
+        opencl_bench,
+        opencl_batch,
+        cpu_priority: pick(
+            cpu_priority_set,
+            cpu_priority,
+            file.cpu_priority.unwrap_or(crate::priority::DEFAULT),
+        ),
         trust_default,
         proxy_default,
         max_cpu_temp,
@@ -1023,7 +1109,6 @@ fn takes_value(flag: &str) -> bool {
             | "--userpass"
             | "-a"
             | "--algo"
-            | "--cpu"
             | "-t"
             | "--threads"
             | "-d"
@@ -1042,6 +1127,8 @@ fn takes_value(flag: &str) -> bool {
             | "--mode"
             | "--lanes-width"
             | "--opencl-platform"
+            | "--opencl-mode"
+            | "--opencl-batch"
             | "--cpu-priority"
             | "--max-cpu-temp"
             | "--max-gpu-temp"
@@ -1084,6 +1171,30 @@ fn is_ignored_value(flag: &str) -> bool {
             | "--api-description"
             | "--api-mcast"
     )
+}
+
+/// `None` is `--cpu` with no count: every allowed core.
+fn take_cpu(
+    args: &[String],
+    index: &mut usize,
+    inline: Option<String>,
+) -> Result<Option<usize>, String> {
+    if let Some(value) = inline {
+        *index += 1;
+        if value.is_empty() {
+            return Err(log::fail("config", "Missing value for flag=--cpu"));
+        }
+        return Ok(Some(check_threads(parse_threads(&value)?)?));
+    }
+    *index += 1;
+    if let Some(next) = args.get(*index) {
+        if !next.starts_with('-') {
+            let value = next.clone();
+            *index += 1;
+            return Ok(Some(check_threads(parse_threads(&value)?)?));
+        }
+    }
+    Ok(None)
 }
 
 fn take_gpu(
@@ -1188,7 +1299,7 @@ fn load_file(path: Option<&str>, urls_empty: bool) -> Result<FileDefaults, Strin
     load_config_text(&text)
 }
 
-/// Prefer `config.json` beside the binary, then `ccminer.conf`.
+/// Prefer `config.json` beside the binary, then the file `ccminer.conf`.
 fn default_config_path() -> Option<std::path::PathBuf> {
     let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
     for name in ["config.json", "ccminer.conf"] {
@@ -1771,6 +1882,9 @@ fn load_config_text(text: &str) -> Result<FileDefaults, String> {
     defaults.keepalive = json_switch(object, "keep-alive")?;
     defaults.background = json_switch(object, "background")?;
     defaults.opencl_platform = json_text(object, "opencl-platform")?;
+    defaults.opencl_mode = json_opencl_mode(object)?;
+    defaults.opencl_bench = json_switch(object, "opencl-bench")?;
+    defaults.opencl_batch = json_opencl_batch(object)?;
     defaults.cpu_priority = json_cpu_priority(object)?;
     defaults.trust_pool = global_trust;
     defaults.proxy = global_proxy;
@@ -1852,11 +1966,11 @@ fn json_cpu_priority(object: &Map<String, Value>) -> Result<Option<u8>, String> 
 
 fn json_mode(object: &Map<String, Value>) -> Result<(HashMode, bool), String> {
     match object.get("mode") {
-        None | Some(Value::Null) => Ok((HashMode::Stock, false)),
+        None | Some(Value::Null) => Ok((HashMode::stock(), false)),
         Some(Value::String(text)) => Ok((parse_mode(text)?, true)),
         Some(_) => Err(log::fail(
             "config",
-            format!("Config mode must be {MODE_VALUES}"),
+            format!("Config mode must be {}", hash::mode_choices()),
         )),
     }
 }
@@ -1864,39 +1978,25 @@ fn json_mode(object: &Map<String, Value>) -> Result<(HashMode, bool), String> {
 /// Hasher settings for one CPU worker.
 #[derive(Clone, Copy)]
 struct CpuPlan {
-    mode: hash::ClusterMode,
+    mode: hash::CpuMode,
     lanes_width: u32,
 }
 
 impl CpuPlan {
+    fn of(mode: hash::CpuMode, width: u32) -> Self {
+        Self {
+            mode,
+            lanes_width: if mode.is_lanes() { width } else { 0 },
+        }
+    }
+
     fn stock() -> Self {
-        Self {
-            mode: hash::ClusterMode::Stock,
-            lanes_width: 0,
-        }
-    }
-
-    fn lanes(lanes_width: u32) -> Self {
-        Self {
-            mode: hash::ClusterMode::Lanes,
-            lanes_width,
-        }
-    }
-
-    fn single() -> Self {
-        Self {
-            mode: hash::ClusterMode::Single,
-            lanes_width: 0,
-        }
+        Self::of(hash::CpuMode::stock(), 0)
     }
 }
 
-fn plan_for(mode: hash::ClusterMode, width: u32) -> CpuPlan {
-    match mode {
-        hash::ClusterMode::Lanes => CpuPlan::lanes(width),
-        hash::ClusterMode::Single => CpuPlan::single(),
-        hash::ClusterMode::Stock => CpuPlan::stock(),
-    }
+fn plan_for(mode: hash::CpuMode, width: u32) -> CpuPlan {
+    CpuPlan::of(mode, width)
 }
 
 /// A worker whose core is not in a cluster takes `fallback`. A pinned
@@ -1904,7 +2004,7 @@ fn plan_for(mode: hash::ClusterMode, width: u32) -> CpuPlan {
 /// the value left for a worker the loop skipped.
 fn cover_unpinned(
     plans: Vec<Option<CpuPlan>>,
-    fallback: hash::ClusterMode,
+    fallback: hash::CpuMode,
     lanes_widths: &[Option<u32>],
 ) -> Vec<CpuPlan> {
     plans
@@ -1914,7 +2014,7 @@ fn cover_unpinned(
             if let Some(plan) = plan {
                 return plan;
             }
-            let width = if fallback == hash::ClusterMode::Lanes {
+            let width = if fallback.is_lanes() {
                 lanes_widths.get(worker).copied().flatten().unwrap_or(0)
             } else {
                 0
@@ -1925,20 +2025,14 @@ fn cover_unpinned(
 }
 
 fn empty_pace() -> hash::ClusterPace {
-    hash::ClusterPace {
-        stock_mhs: None,
-        lanes_mhs: None,
-        single_mhs: None,
-    }
+    hash::ClusterPace::empty()
 }
 
 fn record_of(cores: &str, pace: &hash::ClusterPace, pick: &hash::ClusterPick) -> tune::Record {
     tune::Record {
         cores: cores.to_string(),
         mode: pick.mode,
-        stock: pace.stock_mhs,
-        lanes_rate: pace.lanes_mhs,
-        single_rate: pace.single_mhs,
+        rates: pace.timed(),
         line: pick.line.clone(),
     }
 }
@@ -1953,7 +2047,7 @@ fn lanes_width_list(config: &Config, pin_to: &[affinity::Core]) -> Vec<Option<u3
     if let Some(width) = config.lanes_width {
         return vec![Some(width); config.threads];
     }
-    let explicit_lanes = config.mode_set && matches!(config.mode, HashMode::Lanes);
+    let explicit_lanes = config.mode_set && config.mode.is_lanes();
     if explicit_lanes || !config.mode_set {
         affinity::lanes_widths(pin_to)
     } else {
@@ -1965,7 +2059,10 @@ fn lanes_all(threads: usize, lanes_widths: &[Option<u32>]) -> Vec<CpuPlan> {
     (0..threads)
         .map(|index| {
             let width = lanes_widths.get(index).copied().flatten().unwrap_or(0);
-            CpuPlan::lanes(width)
+            CpuPlan::of(
+                hash::CpuMode::lanes().unwrap_or_else(hash::CpuMode::stock),
+                width,
+            )
         })
         .collect()
 }
@@ -1992,7 +2089,7 @@ fn apply_records(
             if worker >= plans.len() || !cluster.ids.contains(&core.id) {
                 continue;
             }
-            let width = if record.mode == hash::ClusterMode::Lanes {
+            let width = if record.mode.is_lanes() {
                 lanes_widths.get(worker).copied().flatten().unwrap_or(0)
             } else {
                 0
@@ -2003,7 +2100,7 @@ fn apply_records(
     let fallback = records
         .first()
         .map(|record| record.mode)
-        .unwrap_or(hash::ClusterMode::Stock);
+        .unwrap_or_else(hash::CpuMode::stock);
     cover_unpinned(plans, fallback, lanes_widths)
 }
 
@@ -2012,27 +2109,41 @@ fn apply_records(
 const CLUSTER_ROUNDS: usize = 2;
 const CLUSTER_WARMUP: Duration = Duration::from_millis(20);
 
-fn probe_kind_name(kind: hash::ProbeKind) -> &'static str {
-    match kind {
-        hash::ProbeKind::Stock => "stock",
-        hash::ProbeKind::Lanes => "lanes",
-        hash::ProbeKind::Single => "single",
-    }
-}
-
-fn log_probe(cores: &str, round: usize, kind: hash::ProbeKind, sample: (u64, u64), threads: usize) {
+fn log_probe(cores: &str, round: usize, kind: hash::CpuMode, sample: (u64, u64), threads: usize) {
     log::info(
         "hash",
         &format!(
             "CPU probe cores={cores} round={round} kind={} hashes={} us={} threads={threads}",
-            probe_kind_name(kind),
+            kind.name(),
             sample.0,
             sample.1
         ),
     );
 }
 
-fn kind_order(kinds: &[hash::ProbeKind], round: usize) -> Vec<hash::ProbeKind> {
+/// One line when a mode's self-check fails. Same shape as `CPU hash mode=single`.
+fn mode_check_failed(mode: hash::CpuMode, cpu: usize, part: u32) -> String {
+    if part == 0 {
+        format!("CPU hash mode={} check failed", mode.name())
+    } else {
+        format!(
+            "CPU hash mode={} check failed cpu={cpu} part=0x{part:x}",
+            mode.name()
+        )
+    }
+}
+
+fn log_mode_check_failed(mode: hash::CpuMode, cpu: usize, part: u32) {
+    static LOGGED: [AtomicBool; hash::MAX_MODES] =
+        [const { AtomicBool::new(false) }; hash::MAX_MODES];
+    let slot = mode.index();
+    if slot >= hash::MAX_MODES || LOGGED[slot].swap(true, Ordering::AcqRel) {
+        return;
+    }
+    log::info("hash", &mode_check_failed(mode, cpu, part));
+}
+
+fn kind_order(kinds: &[hash::CpuMode], round: usize) -> Vec<hash::CpuMode> {
     let mut order = kinds.to_vec();
     if round % 2 == 1 {
         order.reverse();
@@ -2040,34 +2151,59 @@ fn kind_order(kinds: &[hash::ProbeKind], round: usize) -> Vec<hash::ProbeKind> {
     order
 }
 
-#[derive(Default)]
+fn add_rounds(
+    sums: &mut PaceSum,
+    kinds: &[hash::CpuMode],
+    label: &str,
+    workers: usize,
+    mut sample: impl FnMut(hash::CpuMode) -> Option<(u64, u64)>,
+) {
+    for round in 0..CLUSTER_ROUNDS {
+        for kind in kind_order(kinds, round) {
+            if let Some(sample) = sample(kind) {
+                log_probe(label, round, kind, sample, workers);
+                sums.add(kind, sample);
+            }
+        }
+    }
+}
+
 struct PaceSum {
-    stock: (u64, u64),
-    lanes: (u64, u64),
-    single: (u64, u64),
+    samples: Vec<(u64, u64)>,
 }
 
 impl PaceSum {
-    fn add(&mut self, kind: hash::ProbeKind, sample: (u64, u64)) {
-        let slot = match kind {
-            hash::ProbeKind::Stock => &mut self.stock,
-            hash::ProbeKind::Lanes => &mut self.lanes,
-            hash::ProbeKind::Single => &mut self.single,
+    fn new() -> Self {
+        Self {
+            samples: vec![(0, 0); hash::mode_count()],
+        }
+    }
+
+    fn add(&mut self, kind: hash::CpuMode, sample: (u64, u64)) {
+        let Some(slot) = self.samples.get_mut(kind.index()) else {
+            return;
         };
         slot.0 = slot.0.saturating_add(sample.0);
         slot.1 = slot.1.saturating_add(sample.1);
     }
 
     fn pace(&self) -> hash::ClusterPace {
-        hash::pace_from(self.stock, self.lanes, self.single)
+        let mut pace = hash::ClusterPace::empty();
+        for (index, sample) in self.samples.iter().copied().enumerate() {
+            let Some(mode) = hash::CpuMode::from_code(index as u8) else {
+                continue;
+            };
+            pace.record(mode, sample);
+        }
+        pace
     }
 }
 
-fn empty_pick(cores: &str, in_order: bool) -> hash::ClusterPick {
-    hash::choose_cluster(cores, &empty_pace(), in_order)
+fn empty_pick(cores: &str) -> hash::ClusterPick {
+    hash::choose_cluster(cores, &empty_pace())
 }
 
-fn warm_meter(meter: &mut hash::ClusterMeter, kinds: &[hash::ProbeKind]) {
+fn warm_meter(meter: &mut hash::ClusterMeter, kinds: &[hash::CpuMode]) {
     for kind in kinds {
         let _ = meter.warm(*kind, CLUSTER_WARMUP);
     }
@@ -2087,7 +2223,7 @@ fn cpu_plans(
         return Ok(Vec::new());
     }
     if config.mode_set {
-        return explicit_plans(config, lanes_widths);
+        return explicit_plans(config, pin_to, lanes_widths);
     }
     if !hash::lanes_can_run() && !hash::single_can_run() {
         log::info("hash", "CPU hash mode=stock");
@@ -2096,25 +2232,43 @@ fn cpu_plans(
     Ok(reuse_or_measure(config, pin_to, lanes_widths))
 }
 
-fn explicit_plans(config: &Config, lanes_widths: &[Option<u32>]) -> Result<Vec<CpuPlan>, String> {
+fn explicit_plans(
+    config: &Config,
+    pin_to: &[affinity::Core],
+    lanes_widths: &[Option<u32>],
+) -> Result<Vec<CpuPlan>, String> {
     let threads = config.threads;
     match config.mode {
         HashMode::Portable => {
             log::info("hash", "CPU hash mode=portable");
             Ok(vec![CpuPlan::stock(); threads])
         }
-        HashMode::Stock => {
-            log::info("hash", "CPU hash mode=stock");
+        HashMode::SingleFallback => {
+            log::info("hash", "CPU hash mode=single");
             Ok(vec![CpuPlan::stock(); threads])
         }
-        HashMode::Lanes => {
-            log::info("hash", "CPU hash mode=lanes");
-            Ok(lanes_all(threads, lanes_widths))
-        }
-        HashMode::Single => {
-            log::info("hash", "CPU hash mode=single");
-            Ok(vec![CpuPlan::single(); threads])
-        }
+        HashMode::Cpu(mode) => explicit_mode(mode, pin_to, threads, lanes_widths),
+    }
+}
+
+fn explicit_mode(
+    mode: hash::CpuMode,
+    pin_to: &[affinity::Core],
+    threads: usize,
+    lanes_widths: &[Option<u32>],
+) -> Result<Vec<CpuPlan>, String> {
+    if !hash::kernel_ready(mode) {
+        let (cpu, part) = pin_to
+            .first()
+            .map(|core| (core.id, core.part()))
+            .unwrap_or((0, 0));
+        return Err(log::fail("hash", mode_check_failed(mode, cpu, part)));
+    }
+    log::info("hash", &format!("CPU hash mode={}", mode.name()));
+    if mode.is_lanes() {
+        Ok(lanes_all(threads, lanes_widths))
+    } else {
+        Ok(vec![CpuPlan::of(mode, 0); threads])
     }
 }
 
@@ -2132,9 +2286,12 @@ fn reuse_or_measure(
     }
     if !config.retune {
         match tune::load(config.threads, &clusters) {
-            tune::Loaded::Ready(records) => {
+            tune::Loaded::Ready(records) if saved_kernels_ok(&records, &clusters) => {
                 log::info("hash", "CPU tune source=saved");
                 return apply_records(&records, &clusters, pin_to, lanes_widths, config.threads);
+            }
+            tune::Loaded::Ready(_) => {
+                log::info("hash", "CPU tune file does not match these modes");
             }
             tune::Loaded::Missing => {}
             tune::Loaded::Unusable(message) => log::warn("hash", message),
@@ -2142,30 +2299,44 @@ fn reuse_or_measure(
     }
     let fallback = config.lanes_width.unwrap_or(0);
     let (plans, records) = cluster_plans(config.threads, pin_to, lanes_widths, &clusters, fallback);
-    log::info("hash", "CPU tune source=measured");
+    let source = if records.iter().all(direct_record) {
+        "core"
+    } else {
+        "measured"
+    };
+    log::info("hash", &format!("CPU tune source={source}"));
     if config.lanes_width.is_some() {
         log::info("hash", "CPU tune file not written");
-    } else if records.iter().all(|record| record.single_rate.is_some()) {
+    } else {
         tune::store(config.threads, &clusters, &records);
     }
     plans
 }
 
-fn probe_code(kind: hash::ProbeKind) -> u8 {
-    match kind {
-        hash::ProbeKind::Stock => 1,
-        hash::ProbeKind::Lanes => 2,
-        hash::ProbeKind::Single => 3,
-    }
+/// Every cluster took its assigned core kernel, so no probe ran.
+fn direct_record(record: &tune::Record) -> bool {
+    record.rates.is_empty() && record.mode.has_parts()
 }
 
-fn kind_from_code(code: u8) -> Option<hash::ProbeKind> {
-    match code {
-        1 => Some(hash::ProbeKind::Stock),
-        2 => Some(hash::ProbeKind::Lanes),
-        3 => Some(hash::ProbeKind::Single),
-        _ => None,
+/// A saved pick for an exact core must name that core's kernel. A mode
+/// with a self-check is kept only when that check still passes.
+fn saved_kernels_ok(records: &[tune::Record], clusters: &[affinity::CoreCluster]) -> bool {
+    let ready = hash::kernel_ready;
+    if clusters.is_empty() {
+        return records.first().is_some_and(|record| ready(record.mode));
     }
+    if records.len() != clusters.len() {
+        return false;
+    }
+    clusters.iter().zip(records).all(|(cluster, record)| {
+        if !ready(record.mode) {
+            return false;
+        }
+        match hash::assigned_kernel(cluster.part) {
+            Some(kernel) => record.mode == kernel,
+            None => true,
+        }
+    })
 }
 
 /// Workers take `ready` after open, then one `start`/`finish` pair per window.
@@ -2224,7 +2395,7 @@ fn worker_loop(share: &ProbeShare, mut meter: Option<hash::ClusterMeter>) {
             share.finish.wait();
             break;
         }
-        let kind = kind_from_code(share.kind_code.load(Ordering::Acquire));
+        let kind = hash::CpuMode::from_code(share.kind_code.load(Ordering::Acquire));
         let ran = match (meter.as_mut(), kind) {
             (Some(meter), Some(kind)) => meter.drive(kind, &share.stop, &share.totals),
             _ => false,
@@ -2246,7 +2417,7 @@ fn release_workers(share: &ProbeShare) {
 fn run_window(
     share: &ProbeShare,
     workers: usize,
-    kind: hash::ProbeKind,
+    kind: hash::CpuMode,
     min_hashes: u64,
     min_time: Duration,
     max_time: Duration,
@@ -2254,7 +2425,7 @@ fn run_window(
     share.totals.store(0, Ordering::Release);
     share.skipped.store(0, Ordering::Release);
     share.stop.store(false, Ordering::Release);
-    share.kind_code.store(probe_code(kind), Ordering::Release);
+    share.kind_code.store(kind.code(), Ordering::Release);
     share.start.wait();
     let started = Instant::now();
     loop {
@@ -2281,7 +2452,7 @@ fn run_window(
 fn time_cluster(
     cores: &[affinity::Core],
     width: u32,
-    kinds: &[hash::ProbeKind],
+    kinds: &[hash::CpuMode],
     label: &str,
 ) -> Result<PaceSum, ()> {
     let workers = cores.len();
@@ -2302,23 +2473,18 @@ fn time_cluster(
         for kind in kinds {
             let _ = run_window(&share, workers, *kind, 0, CLUSTER_WARMUP, CLUSTER_WARMUP);
         }
-        let mut sums = PaceSum::default();
-        for round in 0..CLUSTER_ROUNDS {
-            for kind in kind_order(kinds, round) {
-                let (hashes, micros, skipped) = run_window(
-                    &share,
-                    workers,
-                    kind,
-                    hash::PROBE_HASHES,
-                    hash::PROBE_MIN,
-                    hash::PROBE_MAX,
-                );
-                if skipped == 0 && hashes > 0 && micros > 0 {
-                    log_probe(label, round, kind, (hashes, micros), workers);
-                    sums.add(kind, (hashes, micros));
-                }
-            }
-        }
+        let mut sums = PaceSum::new();
+        add_rounds(&mut sums, kinds, label, workers, |kind| {
+            let (hashes, micros, skipped) = run_window(
+                &share,
+                workers,
+                kind,
+                hash::PROBE_HASHES,
+                hash::PROBE_MIN,
+                hash::PROBE_MAX,
+            );
+            (skipped == 0 && hashes > 0 && micros > 0).then_some((hashes, micros))
+        });
         release_workers(&share);
         Ok(sums)
     })
@@ -2340,7 +2506,6 @@ fn cluster_plans(
             vec![record],
         );
     }
-    let kinds = hash::cluster_kinds();
     let mut logged = false;
     let mut plans = vec![None; threads];
     let mut records = Vec::with_capacity(clusters.len());
@@ -2351,25 +2516,35 @@ fn cluster_plans(
             .map(|id| id.to_string())
             .collect::<Vec<_>>()
             .join(",");
-        if !logged {
-            log::info("hash", "Measuring CPU hash mode...");
-            logged = true;
-        }
-        let cores = affinity::probe_cores(cluster, pin_to);
-        let width = cluster.width.unwrap_or(0);
-        let pace = match time_cluster(&cores, width, &kinds, &label) {
-            Ok(sums) => sums.pace(),
-            Err(()) => empty_pace(),
+        let assigned = hash::assigned_kernel(cluster.part);
+        let direct = match assigned {
+            Some(mode) if kernel_ok(mode, cluster) => Some(mode),
+            _ => None,
         };
-        let in_order = affinity::in_order_part(cluster.part);
-        let pick = hash::choose_cluster(&label, &pace, in_order);
+        let (pace, pick) = if let Some(mode) = direct {
+            (empty_pace(), hash::direct_pick(&label, mode))
+        } else {
+            if !logged {
+                log::info("hash", "Measuring CPU hash mode...");
+                logged = true;
+            }
+            let cores = affinity::probe_cores(cluster, pin_to);
+            let width = cluster.width.unwrap_or(0);
+            let kinds = probe_kinds(assigned, cluster);
+            let pace = match time_cluster(&cores, width, &kinds, &label) {
+                Ok(sums) => sums.pace(),
+                Err(()) => empty_pace(),
+            };
+            let pick = hash::choose_cluster(&label, &pace);
+            (pace, pick)
+        };
         log::info("hash", &pick.line);
         records.push(record_of(&label, &pace, &pick));
         for (worker, core) in pin_to.iter().enumerate() {
             if worker >= plans.len() || !cluster.ids.contains(&core.id) {
                 continue;
             }
-            let width = if pick.mode == hash::ClusterMode::Lanes {
+            let width = if pick.mode.is_lanes() {
                 lanes_widths.get(worker).copied().flatten().unwrap_or(0)
             } else {
                 0
@@ -2380,46 +2555,152 @@ fn cluster_plans(
     let fallback = records
         .first()
         .map(|record| record.mode)
-        .unwrap_or(hash::ClusterMode::Stock);
+        .unwrap_or_else(hash::CpuMode::stock);
     (cover_unpinned(plans, fallback, lanes_widths), records)
 }
 
+/// True when the mode matches the shared walk. A failure logs the mode line.
+fn kernel_ok(mode: hash::CpuMode, cluster: &affinity::CoreCluster) -> bool {
+    if hash::kernel_ready(mode) {
+        true
+    } else {
+        log_mode_check_failed(mode, cluster.sample.id, cluster.part);
+        false
+    }
+}
+
+/// Every mode whose self-check passed.
+/// `skip` is a core kernel that already failed and must not be timed.
+fn probe_kinds(skip: Option<hash::CpuMode>, cluster: &affinity::CoreCluster) -> Vec<hash::CpuMode> {
+    hash::all_modes()
+        .into_iter()
+        .filter(|mode| Some(*mode) != skip && kernel_ok(*mode, cluster))
+        .collect()
+}
+
 fn measure_unpinned(width: u32) -> (hash::ClusterPick, hash::ClusterPace) {
-    let kinds = hash::cluster_kinds();
+    let kinds = unpinned_kinds();
     let mut meter = match hash::ClusterMeter::open(width) {
         Ok(meter) => meter,
-        Err(_) => return (empty_pick("unpinned", false), empty_pace()),
+        Err(_) => return (empty_pick("unpinned"), empty_pace()),
     };
     log::info("hash", "Measuring CPU hash mode...");
     warm_meter(&mut meter, &kinds);
-    let mut sums = PaceSum::default();
-    for round in 0..CLUSTER_ROUNDS {
-        for kind in kind_order(&kinds, round) {
-            if let Some(sample) = meter.time(kind) {
-                log_probe("unpinned", round, kind, sample, 1);
-                sums.add(kind, sample);
-            }
-        }
-    }
+    let mut sums = PaceSum::new();
+    add_rounds(&mut sums, &kinds, "unpinned", 1, |kind| meter.time(kind));
     let pace = sums.pace();
-    let pick = hash::choose_cluster("unpinned", &pace, false);
+    let pick = hash::choose_cluster("unpinned", &pace);
     (pick, pace)
 }
 
-fn parse_mode(value: &str) -> Result<HashMode, String> {
-    if value.eq_ignore_ascii_case("lanes") {
-        Ok(HashMode::Lanes)
-    } else if value.eq_ignore_ascii_case("stock") {
-        Ok(HashMode::Stock)
-    } else if value.eq_ignore_ascii_case("portable") {
-        Ok(HashMode::Portable)
-    } else if value.eq_ignore_ascii_case("single") {
-        Ok(HashMode::Single)
+fn opencl_batch_ok(count: u32) -> bool {
+    (65536..=2_097_152).contains(&count) && count.is_power_of_two()
+}
+
+fn parse_opencl_batch(value: &str) -> Result<u32, String> {
+    let text = value.trim();
+    let count = if text.eq_ignore_ascii_case("64k") {
+        65536
+    } else if text.eq_ignore_ascii_case("128k") || text.eq_ignore_ascii_case("132k") {
+        131072
+    } else if text.eq_ignore_ascii_case("256k") {
+        262144
+    } else if text.eq_ignore_ascii_case("512k") {
+        524288
+    } else if text.eq_ignore_ascii_case("1m") {
+        1_048_576
+    } else if text.eq_ignore_ascii_case("2m") {
+        2_097_152
+    } else {
+        text.parse::<u32>().unwrap_or(0)
+    };
+    if opencl_batch_ok(count) {
+        return Ok(count);
+    }
+    Err(log::fail(
+        "config",
+        format!("Invalid opencl-batch value={value}; pass a power of two from 65536 to 2097152"),
+    ))
+}
+
+fn json_opencl_batch(object: &Map<String, Value>) -> Result<Option<u32>, String> {
+    match object.get("opencl-batch") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => {
+            let count = number.as_u64().ok_or_else(|| {
+                log::fail(
+                    "config",
+                    "Config opencl-batch must be a power of two from 65536 to 2097152",
+                )
+            })?;
+            let count = u32::try_from(count).unwrap_or(0);
+            if opencl_batch_ok(count) {
+                Ok(Some(count))
+            } else {
+                Err(log::fail(
+                    "config",
+                    "Config opencl-batch must be a power of two from 65536 to 2097152",
+                ))
+            }
+        }
+        Some(Value::String(text)) => Ok(Some(parse_opencl_batch(text)?)),
+        Some(_) => Err(log::fail(
+            "config",
+            "Config opencl-batch must be a power of two from 65536 to 2097152",
+        )),
+    }
+}
+
+fn parse_opencl_mode(value: &str) -> Result<OpenClMode, String> {
+    if value.eq_ignore_ascii_case("single") {
+        Ok(OpenClMode::Single)
+    } else if value.eq_ignore_ascii_case("lanes") {
+        Ok(OpenClMode::Lanes)
+    } else if value.eq_ignore_ascii_case("sparse") {
+        Ok(OpenClMode::Sparse)
     } else {
         Err(log::fail(
             "config",
-            format!("Invalid mode value={value}; pass {MODE_VALUES}"),
+            format!("Invalid opencl-mode value={value}; pass {OPENCL_MODE_VALUES}"),
         ))
+    }
+}
+
+fn json_opencl_mode(object: &Map<String, Value>) -> Result<Option<OpenClMode>, String> {
+    match json_text(object, "opencl-mode")? {
+        Some(text) => Ok(Some(parse_opencl_mode(&text)?)),
+        None => Ok(None),
+    }
+}
+
+fn unpinned_kinds() -> Vec<hash::CpuMode> {
+    let mut kinds = Vec::new();
+    for mode in hash::all_modes() {
+        if hash::kernel_ready(mode) {
+            kinds.push(mode);
+        } else {
+            log_mode_check_failed(mode, 0, 0);
+        }
+    }
+    kinds
+}
+
+fn parse_mode(value: &str) -> Result<HashMode, String> {
+    if value.eq_ignore_ascii_case("portable") {
+        return Ok(HashMode::Portable);
+    }
+    if value.eq_ignore_ascii_case("lanes") && hash::CpuMode::from_name("lanes").is_none() {
+        return Err(log::fail("config", "Lanes is not in this build"));
+    }
+    if value.eq_ignore_ascii_case("single") && hash::CpuMode::from_name("single").is_none() {
+        return Ok(HashMode::SingleFallback);
+    }
+    match hash::CpuMode::from_name(value) {
+        Some(mode) => Ok(HashMode::Cpu(mode)),
+        None => Err(log::fail(
+            "config",
+            format!("Invalid mode value={value}; pass {}", hash::mode_choices()),
+        )),
     }
 }
 
@@ -2927,22 +3208,228 @@ struct OpenedDevice {
     slot: i32,
 }
 
+/// Open limit, the same cap as the native slot table.
 #[cfg(feature = "opencl")]
-fn collect_devices(plan: &GpuPlan, platform: Option<&str>) -> Result<Vec<OpenedDevice>, String> {
-    Ok(open_plan(plan, platform)?
-        .into_iter()
-        .map(|device| OpenedDevice {
-            index: device.index,
-            name: device.name,
-            pci: device.pci,
-            slot: device.slot.expect("an opened GPU has a slot"),
-        })
-        .collect())
+const GPU_OPEN_LIMIT: usize = 8;
+
+/// A flag, a config key, or a non-empty VAIM_OPENCL_MODE names one kernel for every GPU.
+#[cfg(feature = "opencl")]
+fn opencl_mode_locked(mode: Option<&str>) -> bool {
+    if mode.is_some() {
+        return true;
+    }
+    std::env::var("VAIM_OPENCL_MODE").is_ok_and(|value| !value.trim().is_empty())
+}
+
+#[cfg(feature = "opencl")]
+fn opened_devices(
+    plan: &GpuPlan,
+    platform: Option<&str>,
+    opencl_mode: Option<&str>,
+    opencl_bench: bool,
+    opencl_batch: u32,
+) -> Result<Vec<OpenedDevice>, String> {
+    Ok(
+        open_plan(plan, platform, opencl_mode, opencl_bench, opencl_batch)?
+            .into_iter()
+            .map(|device| OpenedDevice {
+                index: device.index,
+                name: device.name,
+                pci: device.pci,
+                slot: device.slot.expect("an opened GPU has a slot"),
+            })
+            .collect(),
+    )
+}
+
+#[cfg(feature = "opencl")]
+fn wanted_gpu_indexes(plan: &GpuPlan, listed: &[hash::OpenClDevice]) -> Vec<u32> {
+    match plan {
+        GpuPlan::Off => Vec::new(),
+        GpuPlan::All => listed
+            .iter()
+            .take(GPU_OPEN_LIMIT)
+            .map(|device| device.index)
+            .collect(),
+        GpuPlan::Indexes(list) => {
+            let mut out = Vec::new();
+            for index in list {
+                if out.len() == GPU_OPEN_LIMIT {
+                    break;
+                }
+                if out.contains(index) {
+                    continue;
+                }
+                out.push(*index);
+            }
+            out
+        }
+    }
+}
+
+#[cfg(feature = "opencl")]
+fn saved_gpu<'a>(
+    saved: &'a [tune::GpuRecord],
+    pci: &str,
+    name: &str,
+) -> Option<&'a tune::GpuRecord> {
+    saved
+        .iter()
+        .find(|record| tune::same_gpu(record, pci, name))
+}
+
+/// Unset mode. Reuse a matching GPU, measure the rest, and write one GPU section.
+#[cfg(feature = "opencl")]
+fn open_tuned_gpus(
+    plan: &GpuPlan,
+    platform: Option<&str>,
+    opencl_bench: bool,
+    opencl_batch: u32,
+    retune: bool,
+) -> Result<Vec<OpenedDevice>, String> {
+    let saved = match tune::load_gpus() {
+        tune::GpuLoaded::Ready(records) => records,
+        tune::GpuLoaded::Missing => Vec::new(),
+        tune::GpuLoaded::Unusable(message) => {
+            log::warn("gpu", message);
+            Vec::new()
+        }
+    };
+    let listed = hash::list_devices(platform)?;
+    let wanted = wanted_gpu_indexes(plan, &listed);
+    let listed_wanted: Vec<&hash::OpenClDevice> = wanted
+        .iter()
+        .filter_map(|index| listed.iter().find(|device| device.index == *index))
+        .collect();
+    let all_saved = !retune
+        && !listed_wanted.is_empty()
+        && listed_wanted.iter().all(|device| {
+            saved_gpu(&saved, &device.pci, &device.name)
+                .is_some_and(|record| tune::gpu_mode_name(record.mode).is_some())
+        });
+    for index in &wanted {
+        let mode = if retune {
+            -1
+        } else {
+            listed
+                .iter()
+                .find(|device| device.index == *index)
+                .and_then(|device| saved_gpu(&saved, &device.pci, &device.name))
+                .filter(|record| tune::gpu_mode_name(record.mode).is_some())
+                .map(|record| record.mode)
+                .unwrap_or(-1)
+        };
+        hash::set_opencl_device_mode(*index, mode);
+    }
+    if all_saved {
+        log::info("gpu", "GPU tune source=saved");
+        for device in &listed_wanted {
+            if let Some(record) = saved_gpu(&saved, &device.pci, &device.name) {
+                log::info("gpu", &record.line);
+            }
+        }
+    }
+    let opened = opened_devices(plan, platform, None, opencl_bench, opencl_batch)?;
+    let mut attempted = vec![false; saved.len()];
+    for device in &listed_wanted {
+        for (index, record) in saved.iter().enumerate() {
+            if tune::same_gpu(record, &device.pci, &device.name) {
+                attempted[index] = true;
+            }
+        }
+    }
+    let mut merged = Vec::new();
+    for (index, record) in saved.iter().enumerate() {
+        if !attempted[index] {
+            upsert_gpu(&mut merged, record.clone());
+        }
+    }
+    let mut measured_lines = Vec::new();
+    for device in &opened {
+        let Some(result) = hash::gpu_tune_result(device.slot) else {
+            continue;
+        };
+        if result.measured {
+            if let Some(record) = tune::gpu_record(
+                &device.pci,
+                &device.name,
+                &result.platform,
+                device.index,
+                result.mode,
+                result.rates,
+            ) {
+                measured_lines.push(record.line.clone());
+                upsert_gpu(&mut merged, record);
+            }
+        } else if let Some(record) = saved_gpu(&saved, &device.pci, &device.name) {
+            upsert_gpu(&mut merged, record.clone());
+        }
+    }
+    let dropped = saved.iter().enumerate().any(|(index, record)| {
+        attempted[index]
+            && !merged
+                .iter()
+                .any(|kept| tune::same_gpu(kept, &record.pci, &record.name))
+    });
+    if !measured_lines.is_empty() || dropped {
+        if !measured_lines.is_empty() {
+            log::info("gpu", "GPU tune source=measured");
+            for line in &measured_lines {
+                log::info("gpu", line);
+            }
+        }
+        tune::store_gpus(&merged);
+    }
+    Ok(opened)
+}
+
+#[cfg(feature = "opencl")]
+fn upsert_gpu(merged: &mut Vec<tune::GpuRecord>, record: tune::GpuRecord) {
+    if let Some(slot) = merged
+        .iter_mut()
+        .find(|kept| tune::same_gpu(kept, &record.pci, &record.name))
+    {
+        *slot = record;
+    } else {
+        merged.push(record);
+    }
+}
+
+#[cfg(feature = "opencl")]
+fn collect_devices(
+    plan: &GpuPlan,
+    platform: Option<&str>,
+    opencl_mode: Option<&str>,
+    opencl_bench: bool,
+    opencl_batch: u32,
+    retune: bool,
+) -> Result<Vec<OpenedDevice>, String> {
+    if matches!(plan, GpuPlan::Off) {
+        return Ok(Vec::new());
+    }
+    if opencl_mode_locked(opencl_mode) {
+        return opened_devices(plan, platform, opencl_mode, opencl_bench, opencl_batch);
+    }
+    open_tuned_gpus(plan, platform, opencl_bench, opencl_batch, retune)
 }
 
 #[cfg(not(feature = "opencl"))]
-fn collect_devices(plan: &GpuPlan, platform: Option<&str>) -> Result<Vec<OpenedDevice>, String> {
-    let _ = (plan, platform);
+fn collect_devices(
+    plan: &GpuPlan,
+    platform: Option<&str>,
+    opencl_mode: Option<&str>,
+    opencl_bench: bool,
+    opencl_batch: u32,
+    retune: bool,
+) -> Result<Vec<OpenedDevice>, String> {
+    let _ = (
+        plan,
+        platform,
+        opencl_mode,
+        opencl_bench,
+        opencl_batch,
+        retune,
+    );
     Ok(Vec::new())
 }
 
@@ -2973,11 +3460,19 @@ fn print_devices(platform: Option<&str>) -> Result<(), String> {
 }
 
 #[cfg(feature = "opencl")]
-fn open_plan(plan: &GpuPlan, platform: Option<&str>) -> Result<Vec<hash::OpenClDevice>, String> {
+fn open_plan(
+    plan: &GpuPlan,
+    platform: Option<&str>,
+    opencl_mode: Option<&str>,
+    opencl_bench: bool,
+    opencl_batch: u32,
+) -> Result<Vec<hash::OpenClDevice>, String> {
     match plan {
         GpuPlan::Off => Ok(Vec::new()),
-        GpuPlan::First => hash::open_gpus(&[], platform),
-        GpuPlan::Indexes(list) => hash::open_gpus(list, platform),
+        GpuPlan::All => hash::open_gpus(&[], platform, opencl_mode, opencl_bench, opencl_batch),
+        GpuPlan::Indexes(list) => {
+            hash::open_gpus(list, platform, opencl_mode, opencl_bench, opencl_batch)
+        }
     }
 }
 
@@ -3072,7 +3567,14 @@ fn run_miner(config: Config) -> Result<(), String> {
         detach_background(&config.background)?;
     }
     install_signals();
-    let devices = collect_devices(&config.gpus, config.opencl_platform.as_deref())?;
+    let devices = collect_devices(
+        &config.gpus,
+        config.opencl_platform.as_deref(),
+        config.opencl_mode.map(OpenClMode::as_str),
+        config.opencl_bench,
+        config.opencl_batch.unwrap_or(0),
+        config.retune,
+    )?;
     if !matches!(config.gpus, GpuPlan::Off) && devices.is_empty() {
         return Err(log::fail("gpu", missing_gpu_detail()));
     }
@@ -3118,8 +3620,8 @@ fn run_miner(config: Config) -> Result<(), String> {
         }
     }
     let pin_to = affinity::pin_assignment(&pin_order, config.threads);
-    let portable = config.mode_set && matches!(config.mode, HashMode::Portable);
-    let explicit_lanes = config.mode_set && matches!(config.mode, HashMode::Lanes);
+    let portable = config.mode_set && config.mode.is_portable();
+    let explicit_lanes = config.mode_set && config.mode.is_lanes();
     let lanes_widths = lanes_width_list(&config, &pin_to);
     if let Some(width) = config.lanes_width {
         log::info("hash", &format!("CPU lanes width override={width}"));
@@ -3136,16 +3638,14 @@ fn run_miner(config: Config) -> Result<(), String> {
         log::info("hash", &affinity::format_widths(&lanes_widths));
     }
     let plans = cpu_plans(&config, &pin_to, &lanes_widths)?;
-    let any_lanes = plans
-        .iter()
-        .any(|plan| plan.mode == hash::ClusterMode::Lanes);
+    let any_lanes = plans.iter().any(|plan| plan.mode.is_lanes());
     if config.lanes_width.is_none() && !config.mode_set && any_lanes && !pin_to.is_empty() {
         log::info("hash", &affinity::format_widths(&lanes_widths));
     }
     let gpu_mode = if explicit_lanes {
-        hash::ClusterMode::Lanes
+        hash::CpuMode::lanes().unwrap_or_else(hash::CpuMode::stock)
     } else {
-        hash::ClusterMode::Stock
+        hash::CpuMode::stock()
     };
     if !matches!(config.gpus, GpuPlan::Off) {
         for device in &devices {
@@ -3460,7 +3960,7 @@ fn worker(
     gpus: u32,
     gpu: Option<GpuSeat>,
     allow_cpu: bool,
-    mode: hash::ClusterMode,
+    mode: hash::CpuMode,
     portable: bool,
     lanes_width: u32,
     shared: Arc<Shared>,
@@ -3496,24 +3996,13 @@ fn worker(
     if portable {
         hash::set_portable(false);
     }
+    if mode.is_lanes() && lanes_width > 0 {
+        hasher.set_lanes_width(lanes_width);
+    }
     if portable {
-        hasher.use_stock();
+        hasher.use_mode(hash::CpuMode::stock());
     } else {
-        match mode {
-            hash::ClusterMode::Stock => hasher.use_stock(),
-            hash::ClusterMode::Lanes => {
-                if lanes_width > 0 {
-                    hasher.set_lanes_width(lanes_width);
-                }
-            }
-            hash::ClusterMode::Single => {
-                if cfg!(vaim_has_aes) {
-                    hasher.use_single();
-                } else {
-                    hasher.use_stock();
-                }
-            }
-        }
+        hasher.use_mode(mode);
     }
     let stop = StopRegistration::watch(&shared, &hasher);
     let mut jobs = [Job::default(), Job::default(), Job::default()];
@@ -3726,10 +4215,6 @@ fn temp_limit_text(limit: Option<f32>) -> String {
     }
 }
 
-fn round3(value: f64) -> f64 {
-    (value * 1000.0).round() / 1000.0
-}
-
 fn status_loop(shared: Arc<Shared>, quiet: bool) {
     // A slow core can still be inside the first batch at 5s, which prints 0.
     let mut next = Instant::now() + Duration::from_secs(15);
@@ -3740,7 +4225,7 @@ fn status_loop(shared: Arc<Shared>, quiet: bool) {
         }
         let snap = shared.snapshot();
         let peaks = shared.take_status_peaks();
-        let peak = round3(peaks.total);
+        let peak = log::round3(peaks.total);
         log::info(
             "hash",
             &with_suffix(
@@ -3750,7 +4235,7 @@ fn status_loop(shared: Arc<Shared>, quiet: bool) {
         );
         if !quiet {
             for (index, (name, avg)) in snap.solvers.iter().enumerate() {
-                let device_peak = round3(peaks.workers.get(index).copied().unwrap_or(0.0));
+                let device_peak = log::round3(peaks.workers.get(index).copied().unwrap_or(0.0));
                 let accepted = snap.solvers_accepted.get(index).copied().unwrap_or(0);
                 log::info("hash", &format_device(name, *avg, device_peak, accepted));
             }
@@ -4035,7 +4520,7 @@ fn run_connected(
     let mut chunk = [0u8; 4096];
     let mut last_rx = Instant::now();
     let mut last_ping = Instant::now();
-    let silence = pool_silence();
+    let silence = POOL_SILENCE;
     let mut sent_solutions = HashSet::new();
     let mut sent_generation = 0u64;
     // Keyed by the JSON-RPC submit id. An accept credits that share, not the
@@ -4069,7 +4554,7 @@ fn run_connected(
                         continue;
                     }
                     if verbose {
-                        log::debug("pool", &format!("Recv line={line}"));
+                        log::debug("pool", &format!("Recv line={}", log::pool_field(line)));
                     }
                     if let Some(height) = crate::stratum::height_from_text(line) {
                         shared.set_height(height);
@@ -4140,7 +4625,10 @@ fn run_connected(
             ) {
                 log::warn(
                     "pool",
-                    &format!("Skipped duplicate share job={}", message.job_id),
+                    &format!(
+                        "Skipped duplicate share job={}",
+                        log::pool_field(&message.job_id)
+                    ),
                 );
                 continue;
             }
@@ -4198,18 +4686,7 @@ fn run_connected(
 }
 
 /// No pool bytes for this long means the socket is dead.
-/// `VAIM_POOL_SILENCE_SECS` replaces it so a test can reconnect without waiting.
 const POOL_SILENCE: Duration = Duration::from_secs(150);
-
-fn pool_silence() -> Duration {
-    let Ok(text) = std::env::var("VAIM_POOL_SILENCE_SECS") else {
-        return POOL_SILENCE;
-    };
-    match text.parse::<u64>() {
-        Ok(secs) if secs >= 1 => Duration::from_secs(secs),
-        _ => POOL_SILENCE,
-    }
-}
 
 #[expect(
     clippy::too_many_arguments,
@@ -4232,7 +4709,10 @@ fn apply_effects(
             Effect::Send(line) => write_line(io, &line, verbose)?,
             Effect::Extranonce(value) => match assembler.set_extranonce(&value) {
                 Ok(template) => {
-                    log::info("pool", &format!("Set extra nonce nonce={value}"));
+                    log::info(
+                        "pool",
+                        &format!("Set extra nonce nonce={}", log::pool_field(&value)),
+                    );
                     publish(shared, template);
                 }
                 Err(err) => {
@@ -4245,7 +4725,10 @@ fn apply_effects(
             Effect::Target(value) => match assembler.set_target(&value) {
                 Ok(template) => {
                     if verbose {
-                        log::debug("pool", &format!("Set share target target={value}"));
+                        log::debug(
+                            "pool",
+                            &format!("Set share target target={}", log::pool_field(&value)),
+                        );
                     }
                     publish(shared, template);
                 }
@@ -4306,9 +4789,10 @@ fn apply_effects(
                 log::warn(
                     "pool",
                     &format!(
-                        "Rejected share id={}{} latency_ms={latency_ms} reason={reason}",
+                        "Rejected share id={}{} latency_ms={latency_ms} reason={}",
                         snap.accepted + snap.rejected,
-                        worker_field(&snap, Some(worker))
+                        worker_field(&snap, Some(worker)),
+                        log::pool_field(&reason)
                     ),
                 );
                 if apply_share_caps(shared, opts.shares_limit) {
@@ -4317,7 +4801,9 @@ fn apply_effects(
             }
             Effect::SessionId(id) => shared.set_session_id_at(pool_index, id),
             Effect::Xnsub(accepted) => shared.set_xnsub(accepted),
-            Effect::Message(text) => log::info("pool", &format!("Message text={text}")),
+            Effect::Message(text) => {
+                log::info("pool", &format!("Message text={}", log::pool_field(&text)))
+            }
             Effect::Info(text) => log::info("pool", &text),
             Effect::Warn(text) => log::warn("pool", &text),
             Effect::Error(text) => {
@@ -4346,7 +4832,8 @@ fn consider_notify(
                     "job",
                     &format!(
                         "Ignored job id={} clean=false current={}",
-                        notify.job_id, current.job_id
+                        log::pool_field(&notify.job_id),
+                        log::pool_field(&current.job_id)
                     ),
                 );
                 return Ok(());
@@ -4459,7 +4946,8 @@ fn publish(shared: &Shared, template: Option<WorkTemplate>) {
         "job",
         &format!(
             "Set job id={} solution={prefix} clean={}",
-            template.job_id, template.clean
+            log::pool_field(&template.job_id),
+            template.clean
         ),
     );
     shared.note_job(&template);
@@ -4495,7 +4983,7 @@ fn send_log_text(line: &str) -> String {
             .unwrap_or_else(|| "?".to_string());
         return format!("Send method=mining.authorize id={id}");
     }
-    format!("Send line={line}")
+    format!("Send line={}", log::pool_field(line))
 }
 
 enum ReadEvent {
@@ -4565,20 +5053,20 @@ fn dial(
     dial_direct(endpoint, connector, timeout, shared)
 }
 
-fn dial_direct(
-    endpoint: &PoolEndpoint,
-    connector: &Arc<ClientConfig>,
-    timeout: Duration,
+fn dial_resolved(
+    host: &str,
+    port: u16,
     shared: &Shared,
+    mut connect: impl FnMut(&SocketAddr) -> Result<Io, String>,
 ) -> Result<Io, String> {
-    let addrs = (endpoint.host.as_str(), endpoint.port)
+    let addrs = (host, port)
         .to_socket_addrs()
         .map_err(|err| err.to_string())?;
-    let mut last = format!("no address for {}", endpoint.host);
+    let mut last = format!("no address for {host}");
     let mut tried = false;
     for addr in addrs {
         tried = true;
-        match dial_addr(endpoint, connector, timeout, &addr, shared) {
+        match connect(&addr) {
             Ok(io) => return Ok(io),
             Err(err) => last = err,
         }
@@ -4587,9 +5075,20 @@ fn dial_direct(
         }
     }
     if !tried {
-        return Err(format!("no address for {}", endpoint.host));
+        return Err(format!("no address for {host}"));
     }
     Err(last)
+}
+
+fn dial_direct(
+    endpoint: &PoolEndpoint,
+    connector: &Arc<ClientConfig>,
+    timeout: Duration,
+    shared: &Shared,
+) -> Result<Io, String> {
+    dial_resolved(&endpoint.host, endpoint.port, shared, |addr| {
+        dial_addr(endpoint, connector, timeout, addr, shared)
+    })
 }
 
 /// Resolve the proxy, then ask it to reach the pool. The pool name is not looked up here.
@@ -4600,25 +5099,9 @@ fn dial_proxy(
     proxy: &crate::socks::Proxy,
     shared: &Shared,
 ) -> Result<Io, String> {
-    let addrs = (proxy.host.as_str(), proxy.port)
-        .to_socket_addrs()
-        .map_err(|err| err.to_string())?;
-    let mut last = format!("no address for {}", proxy.host);
-    let mut tried = false;
-    for addr in addrs {
-        tried = true;
-        match dial_proxy_addr(endpoint, connector, timeout, &addr, proxy, shared) {
-            Ok(io) => return Ok(io),
-            Err(err) => last = err,
-        }
-        if stopping(shared) {
-            return Err(last);
-        }
-    }
-    if !tried {
-        return Err(format!("no address for {}", proxy.host));
-    }
-    Err(last)
+    dial_resolved(&proxy.host, proxy.port, shared, |addr| {
+        dial_proxy_addr(endpoint, connector, timeout, addr, proxy, shared)
+    })
 }
 
 fn dial_addr(

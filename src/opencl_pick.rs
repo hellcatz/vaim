@@ -6,8 +6,7 @@
 //! runtime stays. CPU devices, including llvmpipe, do not get a number.
 
 use std::collections::HashMap;
-use std::ffi::{c_char, CStr, CString};
-use std::sync::OnceLock;
+use std::ffi::{c_char, CStr};
 
 /// Drivers rusticl will expose when `RUSTICL_ENABLE` is unset.
 pub const RUSTICL_ENABLE_DEFAULT: &str = "iris,radeonsi,nouveau";
@@ -184,16 +183,4 @@ pub extern "C" fn vaim_pick_opencl_devices(
         }
     }
     limit as i32
-}
-
-fn rusticl_enable_c() -> &'static CStr {
-    static VALUE: OnceLock<CString> = OnceLock::new();
-    VALUE.get_or_init(|| {
-        CString::new(RUSTICL_ENABLE_DEFAULT).expect("RUSTICL_ENABLE_DEFAULT has no nul")
-    })
-}
-
-#[no_mangle]
-pub extern "C" fn vaim_default_rusticl_enable() -> *const c_char {
-    rusticl_enable_c().as_ptr()
 }
