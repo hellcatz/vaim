@@ -8,6 +8,7 @@
 
 use std::io::{self, BufRead, BufReader, Write};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -112,11 +113,55 @@ fn print_help() {
     println!("{}", help_text());
 }
 
+/// The reader calls `set` from another thread. `detach` clears the pointer
+/// under the same lock before the hasher is freed, so that call cannot
+/// touch a freed hasher. The reader is not joined: it blocks on stdin, and
+/// a join would keep the process running.
+struct ReaderStop {
+    flag: Mutex<Option<StopFlag>>,
+}
+
+impl ReaderStop {
+    fn new(hasher: &Hasher) -> Self {
+        Self {
+            flag: Mutex::new(Some(StopFlag::from_hasher(hasher))),
+        }
+    }
+
+    fn set(&self, stop: bool) {
+        let guard = self
+            .flag
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(flag) = guard.as_ref() {
+            flag.set(stop);
+        }
+    }
+
+    fn detach(&self) {
+        let mut guard = self
+            .flag
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
+    }
+}
+
+struct ReleaseStop<'a>(&'a ReaderStop);
+
+impl Drop for ReleaseStop<'_> {
+    fn drop(&mut self) {
+        self.0.detach();
+    }
+}
+
 fn run_solver(options: Options) -> Result<(), String> {
     let mut jobs = [Job::default(), Job::default(), Job::default()];
     let mut hasher = Hasher::new()?;
-    let stop = StopFlag::from_hasher(&hasher);
-    let incoming = spawn_reader(stop);
+    let stop = Arc::new(ReaderStop::new(&hasher));
+    // Drop clears the stop pointer before `hasher` is freed, including on `?`.
+    let _release = ReleaseStop(&stop);
+    let incoming = spawn_reader(Arc::clone(&stop));
 
     // The greeting is the first protocol line.
     {
@@ -241,12 +286,10 @@ fn run_solver(options: Options) -> Result<(), String> {
     }
 
     let _ = out.flush();
-    // The reader thread may still be blocked in `set_stop` during teardown.
-    std::mem::forget(hasher);
     Ok(())
 }
 
-fn spawn_reader(stop: StopFlag) -> Receiver<Input> {
+fn spawn_reader(stop: Arc<ReaderStop>) -> Receiver<Input> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let stdin = io::stdin();

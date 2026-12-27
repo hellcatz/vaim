@@ -7,6 +7,7 @@
 //! user did not ask for plain text. `vaim --help OPTION` prints one flag.
 
 use std::io::{self, IsTerminal, Write};
+use std::sync::OnceLock;
 
 struct Item {
     flags: &'static str,
@@ -22,15 +23,17 @@ struct Group {
 
 const LONG_CONFIG: &str = "\
 JSON defaults. Command-line flags override the file.
-With no -c and no URL, vaim loads config.json beside the binary, then ccminer.conf.
+With no -c and no URL, vaim loads config.json beside the binary, then the file ccminer.conf when it is present.
 config.json.example is the key list. It is not loaded on its own.
-Accepted ccminer switches include -d, -t, -b, -q, and the pool flags.
-Ignored ccminer switches include --intensity, --no-longpoll, and --benchmark.
+Accepted switches include -d, -t, -b, -q, and the pool flags.
+Switches that are accepted and ignored: --intensity, --no-longpoll, and --benchmark.
 -k, --cert, and --api-remote are rejected.";
 
 const LONG_CPU: &str = "\
 CPU workers, fastest cores first.
+--cpu with no count uses every allowed core, including beside --gpu.
 With no --cpu, no -t, and no device list, every allowed core is used.
+A device list without --cpu or -t leaves the CPU idle.
 More workers than cores still run. Using every core logs a note.";
 
 const LONG_PRIORITY: &str = "\
@@ -42,7 +45,7 @@ A higher priority that the OS refuses is logged once and mining continues.";
 const LONG_GPU: &str = "\
 0-based devices, for example 0,1,3-5.
 Indexes run from 0 to 15. At most 8 devices are opened.
-With no list, the first device is used.
+With no list, every device is opened, up to 8.
 Without --cpu or -t, only the selected devices hash.
 A device that cannot be opened logs a warning and is skipped.
 The miner stops, and does not hash on the CPU, only when none of the requested devices open.";
@@ -53,6 +56,25 @@ Each GPU is listed once. CPU devices such as llvmpipe are skipped.
 The same PCI device on rusticl and a vendor runtime keeps the vendor runtime.
 Numbers are 0-based after that choice.
 A matching piece of the platform name is enough, for example nvidia or rusticl.";
+
+const LONG_OPENCL_MODE: &str = "\
+single hashes one nonce per work-item.
+lanes bins each round across the eight carryless cases.
+sparse keeps a dirty-lane mask and one thread per nonce.
+With no mode, each GPU is timed and the fastest kernel is saved in vaim-tune.txt.
+VAIM_OPENCL_MODE selects one kernel for every GPU when this flag and the config key are absent.
+A kernel that cannot launch uses single when single matches the CPU.
+An unknown flag or config name is an error.
+An unknown VAIM_OPENCL_MODE warns and uses lanes.";
+
+const LONG_OPENCL_BATCH: &str = "\
+Largest nonce count in one GPU launch.
+A power of two from 65536 to 2097152. 64k, 128k, 256k, 512k, 1m, and 2m
+are the same sizes. 131072 is the default.
+One scratch buffer holds the launch. A device that cannot hold the request
+uses the next smaller size. The scratch log prints requested and nonces.
+VAIM_OPENCL_BATCH is used when this flag and the config key are absent.
+Any other count is an error.";
 
 const LONG_THERMAL: &str = "\
 Pause CPU workers together, and pause each GPU on its own, when its sensor
@@ -69,10 +91,9 @@ Any other job is a pool ping and does not change the work in progress.";
 
 const LONG_ALLOW: &str = "\
 Accept only these hosts. A non-loopback bind needs this list.
-A loopback bind with no list accepts every local connection.
-127.0.0.1 allows any local user on this machine. There is no password,
-so any local process can connect.
-W: or a bare address may quit, seturl, switchpool, pause, and resume.
+A loopback bind with no list accepts local reads and does not change the miner.
+There is no password.
+A bare address or W: may quit, seturl, switchpool, pause, and resume.
 R: may only read.";
 
 const LONG_RETRIES: &str = "\
@@ -112,13 +133,33 @@ On Linux, a terminal installs the script for this user.
 Redirect or pipe the command to print the script.
 Another platform prints the script only when output is redirected.";
 
+fn mode_help_text() -> &'static str {
+    static TEXT: OnceLock<String> = OnceLock::new();
+    TEXT.get_or_init(crate::hash::mode_help).as_str()
+}
+
+fn lanes_width_text() -> &'static str {
+    static TEXT: OnceLock<String> = OnceLock::new();
+    TEXT.get_or_init(crate::hash::lanes_width_help).as_str()
+}
+
+fn shown_text(item: &Item) -> &str {
+    if item.names == ["mode"] {
+        mode_help_text()
+    } else if item.names == ["lanes-width"] {
+        lanes_width_text()
+    } else {
+        item.text
+    }
+}
+
 const GROUPS: &[Group] = &[
     Group {
         title: "Pool",
         items: &[
             Item {
                 flags: "-c, --config FILE",
-                text: "JSON defaults. Command-line flags override the file.\nBeside the binary: config.json, then ccminer.conf.",
+                text: "JSON defaults. Command-line flags override the file.\nBeside the binary: config.json, then the file ccminer.conf.",
                 long: Some(LONG_CONFIG),
                 names: &["c", "config"],
             },
@@ -158,7 +199,7 @@ const GROUPS: &[Group] = &[
         title: "CPU",
         items: &[
             Item {
-                flags: "--cpu N",
+                flags: "--cpu [N]",
                 text: "CPU workers, fastest cores first. No count uses every core.",
                 long: Some(LONG_CPU),
                 names: &["cpu"],
@@ -171,19 +212,19 @@ const GROUPS: &[Group] = &[
             },
             Item {
                 flags: "--mode MODE",
-                text: "portable, stock, lanes, or single. An unset mode times each core cluster.",
+                text: "CPU hash mode.",
                 long: None,
                 names: &["mode"],
             },
             Item {
                 flags: "--lanes-width N",
-                text: "Lane count for every CPU worker, from 8 to 64. Does not write vaim-tune.txt. Ignored with --mode single.",
+                text: "Lane count for every CPU worker.",
                 long: None,
                 names: &["lanes-width"],
             },
             Item {
                 flags: "--retune",
-                text: "Measure again and rewrite vaim-tune.txt. A set --mode is kept.",
+                text: "Measure again and rewrite vaim-tune.txt. A set --mode or --opencl-mode is kept.",
                 long: None,
                 names: &["retune"],
             },
@@ -206,7 +247,7 @@ const GROUPS: &[Group] = &[
             },
             Item {
                 flags: "--gpu [LIST]",
-                text: "0-based devices, for example 0,1,3-5. Indexes 0 to 15. At most 8 are opened. No list uses the first.",
+                text: "0-based devices, for example 0,1,3-5. Indexes 0 to 15. At most 8 are opened. No list uses every device.",
                 long: Some(LONG_GPU),
                 names: &["gpu"],
             },
@@ -215,6 +256,24 @@ const GROUPS: &[Group] = &[
                 text: "Use this OpenCL platform and no other.",
                 long: Some(LONG_OPENCL),
                 names: &["opencl-platform"],
+            },
+            Item {
+                flags: "--opencl-mode MODE",
+                text: "OpenCL kernel: single, lanes, or sparse. Unset tunes each GPU.",
+                long: Some(LONG_OPENCL_MODE),
+                names: &["opencl-mode"],
+            },
+            Item {
+                flags: "--opencl-bench",
+                text: "With an explicit mode, time each kernel that matched the CPU, then mine with it.",
+                long: None,
+                names: &["opencl-bench"],
+            },
+            Item {
+                flags: "--opencl-batch COUNT",
+                text: "GPU launch size, a power of two from 65536 to 2097152. Default is 131072.",
+                long: Some(LONG_OPENCL_BATCH),
+                names: &["opencl-batch"],
             },
             Item {
                 flags: "-n, --ndevs",
@@ -258,7 +317,7 @@ const GROUPS: &[Group] = &[
             },
             Item {
                 flags: "--api-allow LIST",
-                text: "Only these hosts. 127.0.0.1 allows any local process. R: reads. A bare address or W: may change the miner.",
+                text: "Hosts that may connect. A bare address or W: may change the miner. R: reads. With no list, loopback is read-only.",
                 long: Some(LONG_ALLOW),
                 names: &["api-allow"],
             },
@@ -453,13 +512,20 @@ fn render_all(color: bool, width: usize) -> String {
         lines.push(String::new());
         lines.push(paint_heading(group.title, color));
         for item in group.items {
-            lines.extend(item_lines(item, item.text, desc_col, width, color, stacked));
+            lines.extend(item_lines(
+                item,
+                shown_text(item),
+                desc_col,
+                width,
+                color,
+                stacked,
+            ));
         }
     }
     lines.push(String::new());
     lines.extend(wrap_line("vaim --help OPTION prints one flag.", width));
     lines.extend(wrap_line(
-        "With no -c and no -o, config.json then ccminer.conf is used.",
+        "With no -c and no -o, config.json is used, then the file ccminer.conf when it is present.",
         width,
     ));
     lines.join("\n")
@@ -470,7 +536,7 @@ fn render_topic(topic: &str, color: bool, width: usize) -> Result<String, String
     let item = find_item(name)
         .ok_or_else(|| log_fail(&format!("Unknown help topic={topic}; run vaim --help")))?;
     let (desc_col, stacked) = columns(width);
-    let body = item.long.unwrap_or(item.text);
+    let body = item.long.unwrap_or_else(|| shown_text(item));
     let mut lines = item_lines(item, body, desc_col, width, color, stacked);
     if lines.last().is_some_and(String::is_empty) {
         lines.pop();
@@ -720,7 +786,8 @@ pub(crate) fn bash_completion_script(shells: &str) -> String {
     script.push_str("    cur=\"${COMP_WORDS[COMP_CWORD]}\"\n");
     script.push_str("    prev=\"${COMP_WORDS[COMP_CWORD-1]}\"\n");
     script.push_str("    case \"${prev}\" in\n");
-    push_words(&mut script, "--mode", "portable stock lanes single");
+    let mode_words = crate::hash::mode_words();
+    push_words(&mut script, "--mode", &mode_words);
     push_words(&mut script, "--cpu-priority", "0 1 2 3 4 5");
     push_words(&mut script, "--completions", shells);
     push_files(&mut script, "-c|--config", None);

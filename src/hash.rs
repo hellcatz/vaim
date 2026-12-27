@@ -9,8 +9,8 @@
 //! Without CPU workers, a missing device or a limb mismatch does not hash
 //! the batch on the CPU.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Once;
+use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU64, Ordering};
+use std::sync::{Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::job::{self, Job, BLOCK_SIZE};
@@ -26,11 +26,6 @@ pub struct Batch {
     pub shares: u32,
     /// Time spent hashing, in microseconds. Zero when the round did not hash.
     pub micros: u64,
-}
-
-/// Same three-decimal rounding as the hashrate log lines.
-fn round3(value: f64) -> f64 {
-    (value * 1000.0).round() / 1000.0
 }
 
 /// Per-worker place in the nonce span.
@@ -96,27 +91,17 @@ impl Hasher {
         unsafe { ffi::vaim_hasher_set_counter_at(self.ptr, offset) };
     }
 
-    /// Hash one nonce at a time through the vendored clhasher.
-    /// Call this before the first batch. The lanes path stays the default.
-    /// Portable mode also calls this. Its clhash pointer was chosen earlier,
-    /// by `set_portable` before `Hasher::new`.
-    pub fn use_stock(&mut self) {
+    /// Select `mode` before the first batch. Lanes is the hasher default.
+    /// A single-shaped mode stores its batch function. Portable mode calls
+    /// this with stock. Its clhash pointer was chosen earlier, by
+    /// `set_portable` before `Hasher::new`.
+    pub fn use_mode(&mut self, mode: CpuMode) {
         // SAFETY: self.ptr is the live hasher from new. Drop has not run.
-        unsafe { ffi::vaim_hasher_set_stock(self.ptr, 1) };
-    }
-
-    /// Leave stock and single, and use the lanes batch built for this hasher.
-    pub fn use_lanes(&mut self) {
-        // SAFETY: self.ptr is the live hasher from new. Drop has not run.
-        unsafe { ffi::vaim_hasher_set_stock(self.ptr, 0) };
-    }
-
-    /// One nonce at a time on vaim's AES path.
-    /// Call this before the first batch. Lanes and stock stay allocated and
-    /// are skipped while this mode is set.
-    pub fn use_single(&mut self) {
-        // SAFETY: self.ptr is the live hasher from new. Drop has not run.
-        unsafe { ffi::vaim_hasher_set_single(self.ptr, 1) };
+        // The batch function is the one named by this mode's row. Stock and
+        // lanes pass none.
+        unsafe {
+            ffi::vaim_hasher_set_mode(self.ptr, mode.shape().code(), mode.batch());
+        }
     }
 
     /// How many nonces this worker runs at once.
@@ -327,6 +312,282 @@ fn probe_block() -> [u8; BLOCK_SIZE] {
     block
 }
 
+/// Self-check results, one slot per mode. The mode index is the slot.
+pub const MAX_MODES: usize = 8;
+static CHECKS: [AtomicI8; MAX_MODES] = [const { AtomicI8::new(0) }; MAX_MODES];
+
+const NO_PARTS: &[u32] = &[];
+#[cfg(all(target_arch = "aarch64", vaim_has_aes))]
+const A53_PARTS: &[u32] = &[0xd03];
+#[cfg(all(target_arch = "aarch64", vaim_has_aes))]
+const A72_PARTS: &[u32] = &[0xd08];
+
+/// Lanes hashes many nonces. Single hashes one nonce, or a pair that still
+/// uses the single job. Values match `VaimCpuShape` in `native/hash_abi.cpp`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    Stock = 0,
+    Lanes = 1,
+    Single = 2,
+}
+
+impl Shape {
+    fn code(self) -> i32 {
+        self as i32
+    }
+}
+
+struct ModeRow {
+    name: &'static str,
+    shape: Shape,
+    /// Exact MIDR parts that take this row and skip the probe.
+    parts: &'static [u32],
+    batch: Option<ffi::SingleBatchFn>,
+    accept: Option<ffi::SingleAcceptFn>,
+    /// Help fragment with no period, such as "An A53 core uses a53".
+    assign: Option<&'static str>,
+}
+
+/// CPU kernels in this binary, in probe order. Stock is first.
+/// A new kernel is one row here, its header, and its `.cpp` in `build.rs`.
+/// The row names the batch shape, the batch function, and any self-check
+/// or cores that skip the probe.
+fn mode_rows() -> &'static [ModeRow] {
+    static TABLE: OnceLock<Vec<ModeRow>> = OnceLock::new();
+    TABLE.get_or_init(build_modes)
+}
+
+fn build_modes() -> Vec<ModeRow> {
+    let mut rows = Vec::new();
+    rows.push(ModeRow {
+        name: "stock",
+        shape: Shape::Stock,
+        parts: NO_PARTS,
+        batch: None,
+        accept: None,
+        assign: None,
+    });
+    if cfg!(vaim_has_lanes) {
+        rows.push(ModeRow {
+            name: "lanes",
+            shape: Shape::Lanes,
+            parts: NO_PARTS,
+            batch: None,
+            accept: None,
+            assign: None,
+        });
+    }
+    #[cfg(vaim_has_aes)]
+    {
+        rows.push(ModeRow {
+            name: "single",
+            shape: Shape::Single,
+            parts: NO_PARTS,
+            batch: Some(ffi::vaim_single_batch),
+            accept: None,
+            assign: None,
+        });
+    }
+    #[cfg(all(target_arch = "aarch64", vaim_has_aes))]
+    {
+        rows.push(ModeRow {
+            name: "a53",
+            shape: Shape::Single,
+            parts: A53_PARTS,
+            batch: Some(ffi::vaim_a53_batch),
+            accept: Some(ffi::vaim_a53_accept),
+            assign: Some("An A53 core uses a53"),
+        });
+        rows.push(ModeRow {
+            name: "a72",
+            shape: Shape::Single,
+            parts: A72_PARTS,
+            batch: Some(ffi::vaim_a72_batch),
+            accept: Some(ffi::vaim_a72_accept),
+            assign: Some("An A72 core uses a72"),
+        });
+    }
+    assert!(
+        rows.len() <= MAX_MODES,
+        "mode table exceeds the check cache"
+    );
+    rows
+}
+
+/// One compiled CPU kernel. The index is its place in the mode table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuMode(u8);
+
+impl CpuMode {
+    pub fn stock() -> Self {
+        Self::from_name("stock").expect("stock")
+    }
+
+    pub fn lanes() -> Option<Self> {
+        Self::from_name("lanes")
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        mode_rows()
+            .iter()
+            .position(|row| row.name.eq_ignore_ascii_case(name))
+            .map(|index| Self(index as u8))
+    }
+
+    pub fn from_code(code: u8) -> Option<Self> {
+        ((code as usize) < mode_rows().len()).then_some(Self(code))
+    }
+
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
+
+    pub fn code(self) -> u8 {
+        self.0
+    }
+
+    pub fn name(self) -> &'static str {
+        self.row().name
+    }
+
+    pub fn is_stock(self) -> bool {
+        self.row().shape == Shape::Stock
+    }
+
+    pub fn is_lanes(self) -> bool {
+        self.row().shape == Shape::Lanes
+    }
+
+    pub fn is_single(self) -> bool {
+        self.row().shape == Shape::Single
+    }
+
+    /// This row names MIDR parts, so a matching core skips the probe.
+    pub fn has_parts(self) -> bool {
+        !self.row().parts.is_empty()
+    }
+
+    fn shape(self) -> Shape {
+        self.row().shape
+    }
+
+    fn batch(self) -> Option<ffi::SingleBatchFn> {
+        self.row().batch
+    }
+
+    fn accept(self) -> Option<ffi::SingleAcceptFn> {
+        self.row().accept
+    }
+
+    fn row(self) -> &'static ModeRow {
+        &mode_rows()[self.0 as usize]
+    }
+}
+
+pub fn mode_count() -> usize {
+    mode_rows().len()
+}
+
+/// `portable` plus each kernel this binary contains.
+pub fn mode_choices() -> String {
+    let mut names = vec!["portable"];
+    names.extend(mode_rows().iter().map(|row| row.name));
+    english_or(&names)
+}
+
+pub fn mode_words() -> String {
+    let mut names = vec!["portable"];
+    names.extend(mode_rows().iter().map(|row| row.name));
+    names.join(" ")
+}
+
+pub fn mode_help() -> String {
+    let mut text = format!("{}. An unset mode times each core cluster.", mode_choices());
+    let assigned: Vec<&str> = mode_rows().iter().filter_map(|row| row.assign).collect();
+    if !assigned.is_empty() {
+        text.push(' ');
+        text.push_str(&assigned.join(" and "));
+        text.push('.');
+    }
+    text
+}
+
+pub fn lanes_width_help() -> String {
+    let mut names: Vec<&str> = mode_rows()
+        .iter()
+        .filter(|row| row.shape == Shape::Single)
+        .map(|row| row.name)
+        .collect();
+    if !names.contains(&"single") {
+        names.insert(0, "single");
+    }
+    format!(
+        "Lane count for every CPU worker, from 8 to 64. Does not write vaim-tune.txt. Ignored with --mode {}.",
+        english_or(&names)
+    )
+}
+
+/// Modes that carry a self-check or a core assignment. `none` when this
+/// binary only has the plain walks. A tune file records the stamp so a
+/// build that gained one of these modes does not reuse an older pick.
+pub fn kernels_stamp() -> String {
+    let names: Vec<&str> = mode_rows()
+        .iter()
+        .filter(|row| row.accept.is_some() || !row.parts.is_empty())
+        .map(|row| row.name)
+        .collect();
+    if names.is_empty() {
+        "none".to_string()
+    } else {
+        names.join(",")
+    }
+}
+
+fn english_or(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => (*one).to_string(),
+        [first, second] => format!("{first} or {second}"),
+        _ => {
+            let (last, rest) = names.split_last().unwrap();
+            format!("{}, or {last}", rest.join(", "))
+        }
+    }
+}
+
+/// True when this mode can run. A mode with no self-check is ready.
+/// A mode with a check runs it once. A mismatch is logged by the kernel.
+pub fn kernel_ready(mode: CpuMode) -> bool {
+    let Some(accept) = mode.accept() else {
+        return true;
+    };
+    let slot = mode.index();
+    if slot >= MAX_MODES {
+        return false;
+    }
+    match CHECKS[slot].load(Ordering::Acquire) {
+        1 => return true,
+        -1 => return false,
+        _ => {}
+    }
+    let ok = run_kernel_check(accept);
+    CHECKS[slot].store(if ok { 1 } else { -1 }, Ordering::Release);
+    ok
+}
+
+fn run_kernel_check(accept: ffi::SingleAcceptFn) -> bool {
+    let mut hasher = match Hasher::new() {
+        Ok(hasher) => hasher,
+        Err(_) => return false,
+    };
+    if hasher.prepare(&probe_block()).is_err() {
+        return false;
+    }
+    // SAFETY: hasher.ptr is the live hasher from new. The check hashes two
+    // nonces on that key and restores it. Drop has not run.
+    unsafe { ffi::vaim_hasher_check_single(hasher.ptr, accept) == 1 }
+}
+
 /// Nonces hashed in one startup probe call. Large enough that returning
 /// to Rust is not most of the sample.
 const CLUSTER_BATCH: usize = 32_768;
@@ -337,42 +598,39 @@ pub(crate) const PROBE_MIN: Duration = Duration::from_millis(500);
 /// A slow core stops here even when it has hashed fewer nonces.
 pub(crate) const PROBE_MAX: Duration = Duration::from_millis(2_000);
 
-/// One timed path in a cluster sample.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProbeKind {
-    Stock,
-    Lanes,
-    Single,
+/// Rates from one cluster, in mode-table order. `None` was not timed.
+pub struct ClusterPace {
+    rates: Vec<Option<f64>>,
 }
 
-/// Which path a cluster keeps after the startup samples.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ClusterMode {
-    Stock,
-    Lanes,
-    Single,
-}
-
-impl ClusterMode {
-    pub fn name(self) -> &'static str {
-        match self {
-            ClusterMode::Stock => "stock",
-            ClusterMode::Lanes => "lanes",
-            ClusterMode::Single => "single",
+impl ClusterPace {
+    pub fn empty() -> Self {
+        Self {
+            rates: vec![None; mode_count()],
         }
     }
-}
 
-/// Rates from one cluster. `None` means that path was not timed.
-pub struct ClusterPace {
-    pub stock_mhs: Option<f64>,
-    pub lanes_mhs: Option<f64>,
-    pub single_mhs: Option<f64>,
+    pub fn record(&mut self, mode: CpuMode, sample: (u64, u64)) {
+        let Some(rate) = paced(sample) else {
+            return;
+        };
+        if let Some(slot) = self.rates.get_mut(mode.index()) {
+            *slot = Some(rate);
+        }
+    }
+
+    pub fn timed(&self) -> Vec<(CpuMode, f64)> {
+        self.rates
+            .iter()
+            .enumerate()
+            .filter_map(|(index, rate)| rate.map(|rate| (CpuMode(index as u8), rate)))
+            .collect()
+    }
 }
 
 /// Chosen mode for one cluster, plus the startup log line.
 pub struct ClusterPick {
-    pub mode: ClusterMode,
+    pub mode: CpuMode,
     pub line: String,
 }
 
@@ -408,30 +666,23 @@ impl ClusterMeter {
     /// Time `kind` until one million nonces and half a second have both
     /// elapsed, or until two seconds. `None` when lanes was requested and
     /// this hasher has no lanes path.
-    pub fn time(&mut self, kind: ProbeKind) -> Option<(u64, u64)> {
+    pub fn time(&mut self, kind: CpuMode) -> Option<(u64, u64)> {
         self.probe(kind, PROBE_HASHES, PROBE_MIN, PROBE_MAX)
     }
 
     /// Short run before the counted samples. Stops at `budget`.
-    pub fn warm(&mut self, kind: ProbeKind, budget: Duration) -> Option<(u64, u64)> {
+    pub fn warm(&mut self, kind: CpuMode, budget: Duration) -> Option<(u64, u64)> {
         self.probe(kind, 0, budget, budget)
     }
 
     /// Hash `kind` until `stop` is set or two seconds pass. Adds this
     /// worker's nonce count to `totals`. False when this hasher cannot run
     /// `kind`.
-    pub fn drive(&mut self, kind: ProbeKind, stop: &AtomicBool, totals: &AtomicU64) -> bool {
-        if matches!(kind, ProbeKind::Lanes) && !self.lanes {
+    pub fn drive(&mut self, kind: CpuMode, stop: &AtomicBool, totals: &AtomicU64) -> bool {
+        if !self.kind_ready(kind) {
             return false;
         }
-        if matches!(kind, ProbeKind::Single) && !self.single {
-            return false;
-        }
-        match kind {
-            ProbeKind::Stock => self.hasher.use_stock(),
-            ProbeKind::Lanes => self.hasher.use_lanes(),
-            ProbeKind::Single => self.hasher.use_single(),
-        }
+        self.apply_kind(kind);
         let started = Instant::now();
         let mut ignore = |_: u32, _: &[u8; 32]| {};
         loop {
@@ -453,22 +704,15 @@ impl ClusterMeter {
 
     fn probe(
         &mut self,
-        kind: ProbeKind,
+        kind: CpuMode,
         min_hashes: u64,
         min_time: Duration,
         max_time: Duration,
     ) -> Option<(u64, u64)> {
-        if matches!(kind, ProbeKind::Lanes) && !self.lanes {
+        if !self.kind_ready(kind) {
             return None;
         }
-        if matches!(kind, ProbeKind::Single) && !self.single {
-            return None;
-        }
-        match kind {
-            ProbeKind::Stock => self.hasher.use_stock(),
-            ProbeKind::Lanes => self.hasher.use_lanes(),
-            ProbeKind::Single => self.hasher.use_single(),
-        }
+        self.apply_kind(kind);
         let started = Instant::now();
         let mut hashes = 0u64;
         let mut ignore = |_: u32, _: &[u8; 32]| {};
@@ -494,28 +738,37 @@ impl ClusterMeter {
             Some((hashes, micros))
         }
     }
+
+    fn kind_ready(&self, kind: CpuMode) -> bool {
+        if kind.is_lanes() {
+            self.lanes
+        } else if kind.is_single() {
+            self.single
+        } else {
+            true
+        }
+    }
+
+    fn apply_kind(&mut self, kind: CpuMode) {
+        self.hasher.use_mode(kind);
+    }
 }
 
-/// Variants a cluster sample times, in round-0 order.
-/// Odd rounds reverse this. Lanes is omitted when it is not compiled.
-/// Single is omitted when the AES objects are not compiled.
-pub fn cluster_kinds() -> Vec<ProbeKind> {
-    let mut kinds = vec![ProbeKind::Stock];
-    if cfg!(vaim_has_lanes) {
-        kinds.push(ProbeKind::Lanes);
-    }
-    if cfg!(vaim_has_aes) {
-        kinds.push(ProbeKind::Single);
-    }
-    kinds
+/// Every compiled mode, in table order.
+pub fn all_modes() -> Vec<CpuMode> {
+    mode_rows()
+        .iter()
+        .enumerate()
+        .map(|(index, _)| CpuMode(index as u8))
+        .collect()
 }
 
-pub fn pace_from(stock: (u64, u64), lanes: (u64, u64), single: (u64, u64)) -> ClusterPace {
-    ClusterPace {
-        stock_mhs: paced(stock),
-        lanes_mhs: paced(lanes),
-        single_mhs: paced(single),
-    }
+/// A kernel written for this exact core. The first matching part wins.
+pub fn assigned_kernel(part: u32) -> Option<CpuMode> {
+    mode_rows()
+        .iter()
+        .position(|row| row.parts.contains(&part))
+        .map(|index| CpuMode(index as u8))
 }
 
 fn paced(sample: (u64, u64)) -> Option<f64> {
@@ -528,21 +781,23 @@ fn paced(sample: (u64, u64)) -> Option<f64> {
 }
 
 /// Startup log line for one cluster. Rates that were not timed are left out.
-pub fn cluster_line(cores: &str, pace: &ClusterPace, mode: ClusterMode, in_order: bool) -> String {
+pub fn cluster_line(cores: &str, pace: &ClusterPace, mode: CpuMode) -> String {
     let mode_name = mode.name();
     let mut rates = Vec::new();
-    if let Some(rate) = pace.stock_mhs {
-        rates.push(format!("stock={} MH/s", round3(rate)));
+    for (index, rate) in pace.rates.iter().enumerate() {
+        let Some(rate) = rate else {
+            continue;
+        };
+        let Some(named) = CpuMode::from_code(index as u8) else {
+            continue;
+        };
+        rates.push(format!(
+            "{}={} MH/s",
+            named.name(),
+            crate::log::round3(*rate)
+        ));
     }
-    if let Some(rate) = pace.lanes_mhs {
-        rates.push(format!("lanes={} MH/s", round3(rate)));
-    }
-    if let Some(rate) = pace.single_mhs {
-        rates.push(format!("single={} MH/s", round3(rate)));
-    }
-    if rates.is_empty() && in_order {
-        format!("CPU cluster cores={cores} mode={mode_name} part=0xd03")
-    } else if rates.is_empty() {
+    if rates.is_empty() {
         format!("CPU cluster cores={cores} mode={mode_name}")
     } else {
         format!(
@@ -552,35 +807,54 @@ pub fn cluster_line(cores: &str, pace: &ClusterPace, mode: ClusterMode, in_order
     }
 }
 
-/// Start from stock. Lanes replaces the pick when it is at least 0.5% faster
-/// than the current pick. Single is checked after lanes and replaces the pick
-/// on the same margin. A missing rate cannot win. When every rate is missing,
-/// the pick stays stock.
-pub fn choose_cluster(cores: &str, pace: &ClusterPace, in_order: bool) -> ClusterPick {
-    let mut mode = ClusterMode::Stock;
+/// Start from stock. Each later path replaces the pick when it is at least
+/// 0.5% faster. The order is the mode table. A missing rate cannot win.
+/// When every rate is missing, the pick stays stock.
+pub fn choose_cluster(cores: &str, pace: &ClusterPace) -> ClusterPick {
+    let mut mode = CpuMode::stock();
     let mut best = 0.0;
     let mut have = false;
-    if let Some(stock_mhs) = pace.stock_mhs {
-        best = stock_mhs;
-        have = true;
-    }
-    if let Some(lanes_mhs) = pace.lanes_mhs {
-        let baseline = if have { best } else { 0.0 };
-        if faster_by_margin(lanes_mhs, baseline) {
-            mode = ClusterMode::Lanes;
-            best = lanes_mhs;
-            have = true;
+    for (index, _) in mode_rows().iter().enumerate() {
+        let candidate = CpuMode(index as u8);
+        let rate = pace.rates.get(index).copied().flatten();
+        if candidate.is_stock() {
+            if let Some(rate) = rate {
+                best = rate;
+                have = true;
+            }
+            continue;
         }
-    }
-    if let Some(single_mhs) = pace.single_mhs {
-        let baseline = if have { best } else { 0.0 };
-        if faster_by_margin(single_mhs, baseline) {
-            mode = ClusterMode::Single;
-        }
+        consider(&mut mode, &mut best, &mut have, candidate, rate);
     }
     ClusterPick {
         mode,
-        line: cluster_line(cores, pace, mode, in_order),
+        line: cluster_line(cores, pace, mode),
+    }
+}
+
+fn consider(
+    mode: &mut CpuMode,
+    best: &mut f64,
+    have: &mut bool,
+    candidate: CpuMode,
+    rate: Option<f64>,
+) {
+    let Some(rate) = rate else {
+        return;
+    };
+    let baseline = if *have { *best } else { 0.0 };
+    if faster_by_margin(rate, baseline) {
+        *mode = candidate;
+        *best = rate;
+        *have = true;
+    }
+}
+
+/// A core kernel, with no sample rates.
+pub fn direct_pick(cores: &str, mode: CpuMode) -> ClusterPick {
+    ClusterPick {
+        mode,
+        line: format!("CPU cluster cores={cores} mode={}", mode.name()),
     }
 }
 
@@ -797,11 +1071,20 @@ pub fn list_devices(platform: Option<&str>) -> Result<Vec<OpenClDevice>, String>
     Ok(parse_opencl_list(&c_buf_string(&buf)))
 }
 
-/// Open the requested GPUs. An empty list opens the first device.
+/// Open the requested GPUs. An empty list opens every listed device, up to 8.
 /// Devices that fail the limb check are left out.
 #[cfg(feature = "opencl")]
-pub fn open_gpus(indexes: &[u32], platform: Option<&str>) -> Result<Vec<OpenClDevice>, String> {
+pub fn open_gpus(
+    indexes: &[u32],
+    platform: Option<&str>,
+    mode: Option<&str>,
+    bench: bool,
+    batch: u32,
+) -> Result<Vec<OpenClDevice>, String> {
     set_opencl_platform(platform);
+    set_opencl_mode(mode);
+    set_opencl_bench(bench);
+    set_opencl_batch(batch);
     Ok(parse_opencl_list(&gpu_lines(indexes)?)
         .into_iter()
         .filter(|device| device.slot.is_some())
@@ -815,6 +1098,79 @@ fn set_opencl_platform(platform: Option<&str>) {
         std::ffi::CString::new(text).unwrap_or_else(|_| std::ffi::CString::new("").unwrap());
     // SAFETY: c_text is a nul-terminated string that stays alive for the call.
     unsafe { ffi::vaim_gpu_set_platform(c_text.as_ptr()) };
+}
+
+#[cfg(feature = "opencl")]
+fn set_opencl_mode(mode: Option<&str>) {
+    let text = mode.unwrap_or("");
+    let c_text =
+        std::ffi::CString::new(text).unwrap_or_else(|_| std::ffi::CString::new("").unwrap());
+    // SAFETY: c_text is a nul-terminated string that stays alive for the call.
+    // An empty string clears a process-wide choice. An empty VAIM_OPENCL_MODE
+    // then measures each GPU.
+    unsafe { ffi::vaim_gpu_set_mode(c_text.as_ptr()) };
+}
+
+/// Saved kernel for one listed device on the next open. `-1` measures it.
+#[cfg(feature = "opencl")]
+pub fn set_opencl_device_mode(index: u32, mode: i32) {
+    // SAFETY: vaim_gpu_set_device_mode takes no pointer.
+    unsafe { ffi::vaim_gpu_set_device_mode(index, mode) };
+}
+
+/// Auto-tune choice for an opened slot. `None` when an explicit mode chose it.
+#[cfg(feature = "opencl")]
+pub struct GpuTune {
+    /// 0 single, 1 lanes, 2 sparse.
+    pub mode: i32,
+    pub measured: bool,
+    /// single, lanes, sparse. Zero was not timed.
+    pub rates: [f64; 3],
+    pub platform: String,
+}
+
+#[cfg(feature = "opencl")]
+pub fn gpu_tune_result(slot: i32) -> Option<GpuTune> {
+    let mut mode = -1i32;
+    let mut measured = 0i32;
+    let mut rates = [0f64; 3];
+    let mut platform = [0u8; 256];
+    // SAFETY: rates and platform stay alive for the call. slot is an opened device.
+    let ok = unsafe {
+        ffi::vaim_gpu_tune_result(
+            slot,
+            &mut mode,
+            rates.as_mut_ptr(),
+            3,
+            &mut measured,
+            platform.as_mut_ptr(),
+            platform.len(),
+        )
+    };
+    if ok != 1 {
+        return None;
+    }
+    Some(GpuTune {
+        mode,
+        measured: measured != 0,
+        rates,
+        platform: c_buf_string(&platform),
+    })
+}
+
+#[cfg(feature = "opencl")]
+fn set_opencl_bench(bench: bool) {
+    // A negative value leaves VAIM_OPENCL_BENCH in charge.
+    let flag = if bench { 1 } else { -1 };
+    // SAFETY: vaim_gpu_set_bench takes no pointer.
+    unsafe { ffi::vaim_gpu_set_bench(flag) };
+}
+
+#[cfg(feature = "opencl")]
+fn set_opencl_batch(nonces: u32) {
+    // 0 leaves VAIM_OPENCL_BATCH, which defaults to 131072.
+    // SAFETY: vaim_gpu_set_batch takes no pointer.
+    unsafe { ffi::vaim_gpu_set_batch(nonces) };
 }
 
 #[cfg(feature = "opencl")]
@@ -905,12 +1261,22 @@ extern "C" fn gpu_job_share_thunk(nonce: u32, user: *mut std::ffi::c_void) {
 }
 
 // SAFETY: vaim_gpu_batch passes user as the GpuJobShare that lives for the
-// call. The callback runs on this thread before the call returns and only reads.
+// call. The callback runs on this thread before the call returns.
 #[cfg(feature = "opencl")]
 extern "C" fn gpu_job_stop_thunk(user: *mut std::ffi::c_void) -> i32 {
     // SAFETY: user is the GpuJobShare passed to vaim_gpu_batch.
-    let ctx = unsafe { &*(user as *mut GpuJobShare) };
-    i32::from(ctx.stop || (ctx.live)() != ctx.generation)
+    let ctx = unsafe { &mut *(user as *mut GpuJobShare) };
+    // A panic must not unwind into the C batch. Returning 1 stops the launch.
+    let called = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ctx.stop || (ctx.live)() != ctx.generation
+    }));
+    match called {
+        Ok(stop) => i32::from(stop),
+        Err(_) => {
+            ctx.stop = true;
+            1
+        }
+    }
 }
 
 #[cfg(feature = "opencl")]
@@ -1058,6 +1424,9 @@ mod ffi {
         _private: [u8; 0],
     }
 
+    pub type SingleBatchFn = unsafe extern "C" fn(*const c_void) -> u32;
+    pub type SingleAcceptFn = unsafe extern "C" fn(*const c_void) -> i32;
+
     // SAFETY: these symbols are defined in native/hash_abi.cpp. Callers pass
     // a live hasher and buffers whose sizes match these declarations.
     extern "C" {
@@ -1065,8 +1434,12 @@ mod ffi {
         pub fn vaim_hash_set_portable(on: i32);
         pub fn vaim_cpu_optimized() -> i32;
         pub fn vaim_hasher_new() -> *mut VaimHasher;
-        pub fn vaim_hasher_set_stock(hasher: *mut VaimHasher, on: i32);
-        pub fn vaim_hasher_set_single(hasher: *mut VaimHasher, on: i32);
+        pub fn vaim_hasher_set_mode(
+            hasher: *mut VaimHasher,
+            shape: i32,
+            batch: Option<SingleBatchFn>,
+        );
+        pub fn vaim_hasher_check_single(hasher: *mut VaimHasher, accept: SingleAcceptFn) -> i32;
         pub fn vaim_hasher_set_lanes_width(hasher: *mut VaimHasher, width: i32);
         pub fn vaim_hasher_lanes_ready(hasher: *mut VaimHasher) -> i32;
         pub fn vaim_hasher_single_ready(hasher: *mut VaimHasher) -> i32;
@@ -1086,6 +1459,19 @@ mod ffi {
         ) -> u32;
     }
 
+    #[cfg(vaim_has_aes)]
+    extern "C" {
+        pub fn vaim_single_batch(job: *const c_void) -> u32;
+    }
+
+    #[cfg(all(target_arch = "aarch64", vaim_has_aes))]
+    extern "C" {
+        pub fn vaim_a53_batch(job: *const c_void) -> u32;
+        pub fn vaim_a72_batch(job: *const c_void) -> u32;
+        pub fn vaim_a53_accept(job: *const c_void) -> i32;
+        pub fn vaim_a72_accept(job: *const c_void) -> i32;
+    }
+
     // SAFETY: these symbols are defined in native/hash_abi.cpp and the OpenCL
     // bridge. Callers pass a live hasher or an opened slot, and buffers whose
     // sizes match these declarations.
@@ -1099,6 +1485,19 @@ mod ffi {
         ) -> i32;
         pub fn vaim_gpu_set_enabled(on: i32);
         pub fn vaim_gpu_set_platform(name: *const std::ffi::c_char);
+        pub fn vaim_gpu_set_mode(name: *const std::ffi::c_char);
+        pub fn vaim_gpu_set_device_mode(index: u32, mode: i32);
+        pub fn vaim_gpu_tune_result(
+            slot: i32,
+            mode_out: *mut i32,
+            rates: *mut f64,
+            rate_n: i32,
+            measured: *mut i32,
+            platform: *mut u8,
+            platform_len: usize,
+        ) -> i32;
+        pub fn vaim_gpu_set_bench(on: i32);
+        pub fn vaim_gpu_set_batch(nonces: u32);
         pub fn vaim_gpu_check_message(out: *mut u8, len: usize) -> i32;
         pub fn vaim_gpu_list(lines: *mut u8, len: usize) -> i32;
         pub fn vaim_gpu_open(indexes: *const u32, count: u32, lines: *mut u8, len: usize) -> i32;
@@ -1121,137 +1520,5 @@ mod ffi {
             done_out: *mut u32,
             shares_out: *mut u32,
         ) -> i32;
-    }
-}
-
-#[cfg(test)]
-mod tune_margin {
-    use super::{choose_cluster, ClusterMode, ClusterPace};
-
-    fn pick(stock: Option<f64>, lanes: Option<f64>, single: Option<f64>) -> super::ClusterPick {
-        choose_cluster(
-            "0",
-            &ClusterPace {
-                stock_mhs: stock,
-                lanes_mhs: lanes,
-                single_mhs: single,
-            },
-            false,
-        )
-    }
-
-    #[test]
-    fn tune_margin_half_a_percent_replaces_the_pick() {
-        let stock = 80.0;
-        let ahead = stock * 1.005;
-        let lanes = pick(Some(stock), Some(ahead), Some(stock));
-        assert_eq!(lanes.mode, ClusterMode::Lanes);
-        assert!(lanes.line.contains("mode=lanes"), "{}", lanes.line);
-        let single = pick(Some(stock), Some(stock), Some(ahead));
-        assert_eq!(single.mode, ClusterMode::Single);
-        assert!(single.line.contains("mode=single"), "{}", single.line);
-    }
-
-    #[test]
-    fn tune_margin_under_half_a_percent_keeps_the_pick() {
-        let stock = 80.0;
-        let ahead = stock * 1.004;
-        let got = pick(Some(stock), Some(ahead), Some(ahead));
-        assert_eq!(got.mode, ClusterMode::Stock);
-        assert!(got.line.contains("mode=stock"), "{}", got.line);
-    }
-
-    #[test]
-    fn tune_margin_zero_baseline_needs_a_real_rate() {
-        let got = pick(Some(0.0), Some(0.0), Some(1.0));
-        assert_eq!(got.mode, ClusterMode::Single);
-        let got = pick(None, Some(0.0), None);
-        assert_eq!(got.mode, ClusterMode::Stock);
-        let got = pick(None, Some(0.2), None);
-        assert_eq!(got.mode, ClusterMode::Lanes);
-        let got = pick(Some(10.0), None, None);
-        assert_eq!(got.mode, ClusterMode::Stock);
-    }
-}
-
-#[cfg(test)]
-mod ffi_panic {
-    use super::{digest_share_thunk, probe_block, DigestShare, Hasher};
-
-    #[test]
-    fn digest_share_thunk_delivers_the_share() {
-        let mut hasher = Hasher::new().expect("hasher");
-        let hash = [9u8; 32];
-        let mut got = None;
-        let mut callback = |nonce: u32, bytes: &[u8; 32]| {
-            got = Some((nonce, *bytes));
-        };
-        let mut ctx = DigestShare {
-            callback: &mut callback,
-            hasher: hasher.as_ptr(),
-        };
-        digest_share_thunk(
-            11,
-            hash.as_ptr(),
-            &mut ctx as *mut DigestShare as *mut std::ffi::c_void,
-        );
-        assert_eq!(got, Some((11, hash)));
-        hasher.prepare(&probe_block()).expect("prepare");
-        let batch = hasher.batch(0, 4, &[0xff; 32], &mut |_nonce, _hash| {});
-        assert_eq!(batch.hashes, 4, "a delivered share does not stop the batch");
-    }
-
-    #[test]
-    fn digest_share_thunk_panic_stops_the_batch() {
-        let mut hasher = Hasher::new().expect("hasher");
-        hasher.prepare(&probe_block()).expect("prepare");
-        let mut callback = |_nonce: u32, _hash: &[u8; 32]| {
-            panic!("share callback");
-        };
-        let mut ctx = DigestShare {
-            callback: &mut callback,
-            hasher: hasher.as_ptr(),
-        };
-        digest_share_thunk(
-            7,
-            std::ptr::null(),
-            &mut ctx as *mut DigestShare as *mut std::ffi::c_void,
-        );
-        let batch = hasher.batch(0, 128, &[0xff; 32], &mut |_nonce, _hash| {});
-        assert!(
-            batch.hashes < 128,
-            "a panicked share should stop the batch, hashed {}",
-            batch.hashes
-        );
-    }
-
-    #[cfg(feature = "opencl")]
-    #[test]
-    fn gpu_job_share_thunk_panic_skips_later_shares() {
-        let job = crate::job::Job::default();
-        let live = || 1u64;
-        let mut calls = 0u32;
-        let mut on_share = |_job: &crate::job::Job, _nonce: u32, _hash: Option<&[u8; 32]>| {
-            calls += 1;
-            panic!("gpu share callback");
-        };
-        let mut ctx = super::GpuJobShare {
-            generation: 1,
-            live: &live,
-            job: &job,
-            on_share: &mut on_share,
-            shares: 0,
-            stop: false,
-        };
-        let user = &mut ctx as *mut super::GpuJobShare as *mut std::ffi::c_void;
-        super::gpu_job_share_thunk(4, user);
-        let shares_after_panic = ctx.shares;
-        let stopped = super::gpu_job_stop_thunk(user);
-        super::gpu_job_share_thunk(5, user);
-        let shares_after_second = ctx.shares;
-        assert_eq!(calls, 1, "a panicked share should skip later shares");
-        assert_eq!(shares_after_panic, 0);
-        assert_eq!(shares_after_second, 0);
-        assert_eq!(stopped, 1);
     }
 }

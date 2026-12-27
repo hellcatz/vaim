@@ -29,17 +29,6 @@ extern void aesenc(unsigned char *s, const unsigned char *rk);
   aesenc((unsigned char *)&s0, (unsigned char *)&(rc[rci + 2])); \
   aesenc((unsigned char *)&s1, (unsigned char *)&(rc[rci + 3]));
 
-// Unused function. Triggers a shift-count-overflow warning on gcc 8 and above when cross compiling for aarch64
-/*
-static inline void mix2_emu(__m128i *s0, __m128i *s1)
-{
-    __m128i tmp;
-    tmp = (*s0 & 0xffffffff) | ((*s1 & 0xffffffff) << 32) | ((*s0 & 0xffffffff00000000) << 32) | ((*s1 & 0xffffffff00000000) << 64);
-    *s1 = ((*s0 >> 64) & 0xffffffff) | (((*s1 >> 64) & 0xffffffff) << 32) | (((*s0 >> 64) & 0xffffffff00000000) << 32) | (((*s1 >> 64) & 0xffffffff00000000) << 64);
-    *s0 = tmp;
-}
-*/
-
 typedef unsigned int uint32_t;
 
 static inline __m128i _mm_unpacklo_epi32_emu(__m128i a, __m128i b)
@@ -69,36 +58,14 @@ static inline __m128i _mm_unpackhi_epi32_emu(__m128i a, __m128i b)
   s1 = _mm_unpackhi_epi32_emu(s0, s1); \
   s0 = tmp;
 
-/* load constants */
 void load_constants_port();
 
-/* Tweak constants with seed */
-void tweak_constants(const unsigned char *pk_seed, const unsigned char *sk_seed,
-              unsigned long long seed_length);
-
-/* Haraka Sponge */
-void haraka_S(unsigned char *out, unsigned long long outlen,
-              const unsigned char *in, unsigned long long inlen);
-
-/* Applies the 512-bit Haraka permutation to in. */
 void haraka512_perm(unsigned char *out, const unsigned char *in);
 
-/* Implementation of Haraka-512 */
 void haraka512_port(unsigned char *out, const unsigned char *in);
 
-/* Implementation of Haraka-512 */
 void haraka512_port_keyed(unsigned char *out, const unsigned char *in, const u128 *rc);
 
-/* Applies the 512-bit Haraka permutation to in, using zero key. */
-void haraka512_perm_zero(unsigned char *out, const unsigned char *in);
-
-/* Implementation of Haraka-512, using zero key */
-void haraka512_port_zero(unsigned char *out, const unsigned char *in);
-
-/* Implementation of Haraka-256 */
 void haraka256_port(unsigned char *out, const unsigned char *in);
-
-/* Implementation of Haraka-256 using sk.seed constants */
-void haraka256_sk(unsigned char *out, const unsigned char *in);
 
 #endif

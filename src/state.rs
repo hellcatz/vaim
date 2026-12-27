@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Trailing window for the "now" rate. Lifetime averages stay beside it.
@@ -15,6 +15,7 @@ const RECENT_WINDOW: Duration = Duration::from_secs(10);
 const HASH_WINDOW_US: u64 = 1_000_000;
 
 use crate::hash::StopFlag;
+use crate::log::round3;
 use crate::socks::Proxy;
 use crate::stratum::{PoolEndpoint, WorkTemplate};
 
@@ -250,6 +251,14 @@ pub struct Shared {
     redirect: Mutex<Option<RedirectDial>>,
 }
 
+/// Take the lock. A poisoned guard is recovered so one panic does not
+/// abort the next caller. The protected value may be mid-update.
+fn guard<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 impl Shared {
     pub fn with_pools(specs: Vec<PoolSpec>, workers: usize, gpu_names: &[&str]) -> Self {
         let mut slots: Vec<PoolSlot> = specs.into_iter().map(fresh_slot).collect();
@@ -304,12 +313,12 @@ impl Shared {
 
     /// New pools from seturl follow the global proxy, not another pool's override.
     pub fn set_proxy_default(&self, proxy: Option<Proxy>) {
-        *self.proxy_default.lock().expect("proxy") = proxy;
+        *guard(&self.proxy_default) = proxy;
     }
 
     /// Proxy for the pool the session is dialing. A redirect keeps this proxy.
     pub fn active_proxy(&self) -> Option<Proxy> {
-        let pools = self.pools.lock().expect("pools");
+        let pools = guard(&self.pools);
         let active = self.active.load(Ordering::Relaxed);
         pools.get(active).and_then(|slot| slot.proxy.clone())
     }
@@ -321,25 +330,25 @@ impl Shared {
 
     /// The active pool follows a pool-supplied host and port.
     pub fn pool_trusts(&self) -> bool {
-        let pools = self.pools.lock().expect("pools");
+        let pools = guard(&self.pools);
         let active = self.active.load(Ordering::Relaxed);
         pools.get(active).is_some_and(|slot| slot.trust_pool)
     }
 
     pub fn set_redirect(&self, endpoint: PoolEndpoint, wait: Duration) {
-        *self.redirect.lock().expect("redirect") = Some(RedirectDial { endpoint, wait });
+        *guard(&self.redirect) = Some(RedirectDial { endpoint, wait });
     }
 
     pub fn take_redirect(&self) -> Option<RedirectDial> {
-        self.redirect.lock().expect("redirect").take()
+        guard(&self.redirect).take()
     }
 
     pub fn redirect_pending(&self) -> bool {
-        self.redirect.lock().expect("redirect").is_some()
+        guard(&self.redirect).is_some()
     }
 
     pub fn clear_redirect(&self) {
-        *self.redirect.lock().expect("redirect") = None;
+        *guard(&self.redirect) = None;
     }
 
     /// One share did not fit on the session queue. The count is the total so far.
@@ -368,7 +377,7 @@ impl Shared {
     }
 
     pub fn endpoint(&self) -> PoolEndpoint {
-        let pools = self.pools.lock().expect("pools");
+        let pools = guard(&self.pools);
         let active = self.active.load(Ordering::Relaxed);
         pools
             .get(active)
@@ -389,16 +398,14 @@ impl Shared {
 
     /// Session id stored for pool `index`. Empty text is not stored.
     pub fn session_id_at(&self, index: usize) -> Option<String> {
-        self.pools
-            .lock()
-            .expect("pools")
+        guard(&self.pools)
             .get(index)
             .and_then(|slot| slot.session_id.clone())
     }
 
     pub fn set_session_id_at(&self, index: usize, id: Option<String>) {
         let id = id.filter(|text| !text.is_empty());
-        let mut pools = self.pools.lock().expect("pools");
+        let mut pools = guard(&self.pools);
         if let Some(slot) = pools.get_mut(index) {
             slot.session_id = id;
         }
@@ -406,9 +413,9 @@ impl Shared {
 
     /// Append a pool and switch to it. False when the list is already full.
     pub fn append_pool(&self, endpoint: PoolEndpoint) -> bool {
-        let proxy = self.proxy_default.lock().expect("proxy").clone();
+        let proxy = guard(&self.proxy_default).clone();
         let index = {
-            let mut pools = self.pools.lock().expect("pools");
+            let mut pools = guard(&self.pools);
             if pools.len() >= POOL_CAP {
                 return false;
             }
@@ -434,7 +441,7 @@ impl Shared {
     pub fn activate(&self, index: usize, interrupt: bool) -> bool {
         let now = Instant::now();
         let switched = {
-            let mut pools = self.pools.lock().expect("pools");
+            let mut pools = guard(&self.pools);
             if index >= pools.len() || pools[index].disabled {
                 return false;
             }
@@ -468,7 +475,7 @@ impl Shared {
 
     pub fn activate_next(&self, interrupt: bool) -> bool {
         let next = {
-            let pools = self.pools.lock().expect("pools");
+            let pools = guard(&self.pools);
             let current = self.active.load(Ordering::Relaxed);
             next_enabled(&pools, current)
         };
@@ -485,7 +492,7 @@ impl Shared {
     pub fn retire_active(&self) -> bool {
         let now = Instant::now();
         let switched = {
-            let mut pools = self.pools.lock().expect("pools");
+            let mut pools = guard(&self.pools);
             let current = self.active.load(Ordering::Relaxed);
             if let Some(slot) = pools.get_mut(current) {
                 slot.disabled = true;
@@ -512,10 +519,7 @@ impl Shared {
     }
 
     pub fn retry_plan(&self) -> RetryPlan {
-        let enabled = self
-            .pools
-            .lock()
-            .expect("pools")
+        let enabled = guard(&self.pools)
             .iter()
             .filter(|slot| !slot.disabled)
             .count();
@@ -544,7 +548,7 @@ impl Shared {
 
     /// The active pool's share cap. Several enabled pools rotate. One exits.
     pub fn shares_limit_status(&self) -> LimitStatus {
-        let pools = self.pools.lock().expect("pools");
+        let pools = guard(&self.pools);
         let active = self.active.load(Ordering::Relaxed);
         let Some(slot) = pools.get(active) else {
             return LimitStatus::None;
@@ -564,7 +568,7 @@ impl Shared {
     }
 
     pub fn time_limit_status(&self) -> LimitStatus {
-        let pools = self.pools.lock().expect("pools");
+        let pools = guard(&self.pools);
         let active = self.active.load(Ordering::Relaxed);
         let Some(slot) = pools.get(active) else {
             return LimitStatus::None;
@@ -588,7 +592,7 @@ impl Shared {
     pub fn note_job(&self, template: &WorkTemplate) {
         let share = crate::stratum::difficulty_of_target_hex(&template.target_hex);
         let net = crate::stratum::compact_difficulty(template.nbits);
-        let mut pools = self.pools.lock().expect("pools");
+        let mut pools = guard(&self.pools);
         let active = self.active.load(Ordering::Relaxed);
         let Some(slot) = pools.get_mut(active) else {
             return;
@@ -608,14 +612,14 @@ impl Shared {
         }
     }
 
-    /// A submitted share. `solved` counts a hash under the network target,
+    /// A submitted share. `solved` counts a hash at or under the network target,
     /// including one the pool later rejects. `best` is the highest share
     /// difficulty seen on that pool. `nbits` is the job the share was
     /// hashed for, not whatever job is current when the share is sent.
     pub fn note_share(&self, pool: usize, hash: &[u8; 32], nbits: u32) {
         let solved = crate::stratum::hash_meets_nbits(hash, nbits);
         let diff = crate::stratum::hash_difficulty(hash);
-        let mut pools = self.pools.lock().expect("pools");
+        let mut pools = guard(&self.pools);
         let Some(slot) = pools.get_mut(pool) else {
             return;
         };
@@ -628,14 +632,14 @@ impl Shared {
     }
 
     pub fn note_stale(&self, pool: usize) {
-        if let Some(slot) = self.pools.lock().expect("pools").get_mut(pool) {
+        if let Some(slot) = guard(&self.pools).get_mut(pool) {
             slot.stale = slot.stale.saturating_add(1);
         }
     }
 
     pub fn set_height(&self, height: u64) {
         let active = self.active.load(Ordering::Relaxed);
-        if let Some(slot) = self.pools.lock().expect("pools").get_mut(active) {
+        if let Some(slot) = guard(&self.pools).get_mut(active) {
             slot.height = height;
         }
     }
@@ -647,7 +651,7 @@ impl Shared {
     }
 
     pub fn work(&self) -> Option<Arc<WorkTemplate>> {
-        self.work.lock().expect("work").clone()
+        guard(&self.work).clone()
     }
 
     pub fn generation(&self) -> u64 {
@@ -657,20 +661,20 @@ impl Shared {
     pub fn publish(&self, mut template: WorkTemplate) {
         let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
         template.generation = generation;
-        *self.work.lock().expect("work") = Some(Arc::new(template));
+        *guard(&self.work) = Some(Arc::new(template));
         self.interrupt();
     }
 
     pub fn clear_work(&self) {
         self.open_wait();
-        *self.work.lock().expect("work") = None;
+        *guard(&self.work) = None;
         self.generation.fetch_add(1, Ordering::Relaxed);
         self.interrupt();
     }
 
     fn open_wait(&self) {
         let now = Instant::now();
-        let mut pools = self.pools.lock().expect("pools");
+        let mut pools = guard(&self.pools);
         let active = self.active.load(Ordering::Relaxed);
         if let Some(slot) = pools.get_mut(active) {
             if slot.wait_open.is_none() {
@@ -680,21 +684,18 @@ impl Shared {
     }
 
     pub fn register_stop(&self, stop: StopFlag) {
-        self.stops.lock().expect("stops").push(stop);
+        guard(&self.stops).push(stop);
     }
 
     /// Drop a worker's stop handle. Call this before freeing its hasher.
     /// `interrupt` holds this same lock while it signals, so a removed
     /// handle is not signaled after the call returns.
     pub fn unregister_stop(&self, stop: StopFlag) {
-        self.stops
-            .lock()
-            .expect("stops")
-            .retain(|existing| !existing.same_hasher(stop));
+        guard(&self.stops).retain(|existing| !existing.same_hasher(stop));
     }
 
     pub fn interrupt(&self) {
-        for stop in self.stops.lock().expect("stops").iter() {
+        for stop in guard(&self.stops).iter() {
             stop.set(true);
         }
     }
@@ -721,7 +722,7 @@ impl Shared {
     /// than one millisecond.
     pub fn add_hashes(&self, index: usize, hashes: u64, wall_us: u64, hash_us: u64) {
         let now = Instant::now();
-        let mut stats = self.stats.lock().expect("stats");
+        let mut stats = guard(&self.stats);
         let mut paced = false;
         if let Some(worker) = stats.workers.get_mut(index) {
             worker.hashes = worker.hashes.saturating_add(hashes);
@@ -770,7 +771,7 @@ impl Shared {
     /// The control socket does not call this. A window with no new hash
     /// span stays at zero instead of repeating the last pace.
     pub fn take_status_peaks(&self) -> StatusPeaks {
-        let mut stats = self.stats.lock().expect("stats");
+        let mut stats = guard(&self.stats);
         let workers = stats
             .workers
             .iter_mut()
@@ -787,7 +788,7 @@ impl Shared {
 
     pub fn set_xnsub(&self, accepted: bool) {
         let active = self.active.load(Ordering::Relaxed);
-        if let Some(slot) = self.pools.lock().expect("pools").get_mut(active) {
+        if let Some(slot) = guard(&self.pools).get_mut(active) {
             slot.xnsub = accepted;
         }
     }
@@ -803,8 +804,8 @@ impl Shared {
         latency_ms: i64,
     ) {
         let now = Instant::now();
-        let mut pools = self.pools.lock().expect("pools");
-        let mut stats = self.stats.lock().expect("stats");
+        let mut pools = guard(&self.pools);
+        let mut stats = guard(&self.stats);
         if let Some(slot) = pools.get_mut(pool) {
             if accepted {
                 slot.accepted = slot.accepted.saturating_add(1);
@@ -828,27 +829,21 @@ impl Shared {
             return;
         }
         let index = self.connected_pool.load(Ordering::Relaxed);
-        if let Some(slot) = self.pools.lock().expect("pools").get_mut(index) {
+        if let Some(slot) = guard(&self.pools).get_mut(index) {
             slot.disconnects = slot.disconnects.saturating_add(1);
             slot.xnsub = false;
         }
     }
 
     pub fn hashrate_mhs(&self) -> f64 {
-        self.stats
-            .lock()
-            .expect("stats")
-            .workers
-            .iter()
-            .map(worker_mhs)
-            .sum()
+        guard(&self.stats).workers.iter().map(worker_mhs).sum()
     }
 
     pub fn snapshot(&self) -> Snapshot {
         let now = Instant::now();
-        let pools = self.pools.lock().expect("pools");
-        let stats = self.stats.lock().expect("stats");
-        let work = self.work.lock().expect("work");
+        let pools = guard(&self.pools);
+        let stats = guard(&self.stats);
+        let work = guard(&self.work);
         let active = self.active.load(Ordering::Relaxed);
         let gpu_at = stats.workers.len().saturating_sub(self.gpu_names.len());
         let last = stats.workers.len();
@@ -951,11 +946,11 @@ impl Shared {
 
 impl Shared {
     pub(crate) fn store_sensors(&self, report: crate::telemetry::SensorReport) {
-        *self.sensors.lock().expect("sensors") = report;
+        *guard(&self.sensors) = report;
     }
 
     pub(crate) fn sensors_report(&self) -> crate::telemetry::SensorReport {
-        let mut report = self.sensors.lock().expect("sensors").clone();
+        let mut report = guard(&self.sensors).clone();
         self.stamp_reasons(&mut report);
         crate::telemetry::finish_report(&mut report);
         report
@@ -967,7 +962,7 @@ impl Shared {
 
     pub(crate) fn recent_mhs_list(&self) -> Vec<f64> {
         let now = Instant::now();
-        let stats = self.stats.lock().expect("stats");
+        let stats = guard(&self.stats);
         stats
             .workers
             .iter()
@@ -1160,8 +1155,4 @@ fn recent_mhs(meter: &WorkerMeter, start: Instant, now: Instant) -> f64 {
         .map(|sample| sample.hashes)
         .sum();
     (hashes as f64) / span.as_secs_f64() / 1_000_000.0
-}
-
-fn round3(value: f64) -> f64 {
-    (value * 1000.0).round() / 1000.0
 }

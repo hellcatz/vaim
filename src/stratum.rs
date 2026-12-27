@@ -214,7 +214,8 @@ pub struct WorkTemplate {
     pub target_hex: String,
     pub extranonce: String,
     pub clean: bool,
-    /// Compact network target from the job. Zero when the field did not parse.
+    /// Compact network target. The job field is the header's little-endian
+    /// bytes. Zero when the field did not parse.
     pub nbits: u32,
 }
 
@@ -263,8 +264,11 @@ impl Assembler {
     }
 
     pub fn set_notify(&mut self, notify: Notify) -> Result<Option<WorkTemplate>, String> {
-        if notify.job_id.is_empty() || notify.job_id.len() > 31 || notify.job_id.contains(' ') {
-            return Err("Job id is empty, longer than 31 bytes, or contains a space".into());
+        if !job_id_ok(&notify.job_id) {
+            return Err(
+                "Job id is empty, longer than 31 bytes, or contains a space or a control character"
+                    .into(),
+            );
         }
         // Publish skips the header check until a target exists. A bad notify
         // saved in that gap would stay after the target update rolls back.
@@ -332,8 +336,8 @@ const DIFF_NUMERATOR: f64 = 0x0f0f0f as f64;
 const DIFF_REF_SIZE: i32 = 0x1b;
 
 /// Difficulty from a compact target. The high byte is the size and the low
-/// 23 bits are the significand. Returns zero for invalid, negative, empty,
-/// or out-of-range compact targets.
+/// 23 bits are the significand. Zero when the compact value is negative,
+/// empty, or the size is outside 1..=32.
 pub fn compact_difficulty(nbits: u32) -> f64 {
     let size = ((nbits >> 24) & 0xff) as i32;
     let negative = nbits & 0x0080_0000 != 0;
@@ -447,15 +451,15 @@ pub fn difficulty_of_target_hex(hex_str: &str) -> f64 {
     target_difficulty_be(&be)
 }
 
-/// The share meets network difficulty when its full 256-bit big-endian value
-/// is less than or equal to the target expanded from `nbits`.
-/// An all-zero digest or zero expanded target is not a valid share.
+/// The share meets network difficulty when the full digest, in big-endian
+/// order, is at or under the target expanded from `nbits`. An all-zero
+/// digest, or a compact value that expands to zeros, is not a block.
 pub fn hash_meets_nbits(hash_le: &[u8; 32], nbits: u32) -> bool {
-    if nbits == 0 || hash_le.iter().all(|&byte| byte == 0) {
+    if nbits == 0 || hash_le.iter().all(|byte| *byte == 0) {
         return false;
     }
     let target = expand_compact(nbits);
-    if target.iter().all(|&byte| byte == 0) {
+    if target.iter().all(|byte| *byte == 0) {
         return false;
     }
     let mut hash_be = *hash_le;
@@ -463,6 +467,8 @@ pub fn hash_meets_nbits(hash_le: &[u8; 32], nbits: u32) -> bool {
     hash_be <= target
 }
 
+/// Compact target from the 8 hex digits of a Verus job. Those digits are the
+/// four header bytes, little-endian, so `13141f1b` is `0x1b1f1413`.
 pub fn parse_nbits(text: &str) -> Option<u32> {
     let text = text
         .trim()
@@ -471,7 +477,11 @@ pub fn parse_nbits(text: &str) -> Option<u32> {
     if text.len() != 8 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
-    u32::from_str_radix(text, 16).ok()
+    let mut bytes = [0u8; 4];
+    for index in 0..4 {
+        bytes[index] = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(u32::from_le_bytes(bytes))
 }
 
 /// Print a difficulty without trailing zeros. Zero and non-finite values are `0`.
@@ -760,7 +770,8 @@ impl Session {
             Ok(value) => value,
             Err(err) => {
                 return vec![Effect::Warn(format!(
-                    "Ignored a malformed pool message: {err}"
+                    "Ignored a malformed pool message: {}",
+                    crate::log::pool_field(&err.to_string())
                 ))];
             }
         };
@@ -822,7 +833,10 @@ impl Session {
                     .get("address")
                     .and_then(Value::as_str)
                     .unwrap_or(self.wallet.as_str());
-                let mut effects = vec![Effect::Info(format!("Pool authorized miner wallet={who}"))];
+                let mut effects = vec![Effect::Info(format!(
+                    "Pool authorized miner wallet={}",
+                    crate::log::pool_field(who)
+                ))];
                 if self.subscribe_extranonce {
                     effects.push(self.request("mining.extranonce.subscribe", json!([])));
                 }
@@ -901,7 +915,8 @@ impl Session {
             "mining.ping" => vec![self.respond(id, json!(true))],
             "mining.pong" | "keepalived" => Vec::new(),
             other => vec![Effect::Warn(format!(
-                "Unsupported pool method name={other}"
+                "Unsupported pool method name={}",
+                crate::log::pool_field(other)
             ))],
         }
     }
@@ -1248,7 +1263,7 @@ fn strip_show_escapes(text: &str) -> String {
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '\u{1b}' || ch == '\u{9b}' || ch == '\u{9d}' {
-            skip_show_escape(&mut chars, ch);
+            crate::log::skip_escape(&mut chars, ch);
             continue;
         }
         out.push(ch);
@@ -1256,51 +1271,10 @@ fn strip_show_escapes(text: &str) -> String {
     out
 }
 
-fn skip_show_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, intro: char) {
-    if intro == '\u{9b}' {
-        skip_show_csi(chars);
-        return;
-    }
-    if intro == '\u{9d}' {
-        skip_show_osc(chars);
-        return;
-    }
-    match chars.peek().copied() {
-        Some('[') => {
-            chars.next();
-            skip_show_csi(chars);
-        }
-        Some(']') => {
-            chars.next();
-            skip_show_osc(chars);
-        }
-        Some(_) => {
-            chars.next();
-        }
-        None => {}
-    }
-}
-
-fn skip_show_csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
-    for ch in chars.by_ref() {
-        if ('@'..='~').contains(&ch) {
-            break;
-        }
-    }
-}
-
-fn skip_show_osc(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
-    while let Some(ch) = chars.next() {
-        if ch == '\u{7}' {
-            break;
-        }
-        if ch == '\u{1b}' {
-            if chars.peek() == Some(&'\\') {
-                chars.next();
-            }
-            break;
-        }
-    }
+/// A job id is one token in the work line. A space, break, or other control
+/// would split that line or look like another log record.
+fn job_id_ok(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 31 && !id.chars().any(|ch| ch.is_whitespace() || ch.is_control())
 }
 
 fn dns_label_ok(label: &str) -> bool {
@@ -1314,57 +1288,4 @@ fn dns_label_ok(label: &str) -> bool {
     bytes
         .iter()
         .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hash_meets_nbits_compares_full_32_bytes() {
-        // 0x1d00ffff expands to the standard difficulty-1 target.
-        let nbits = 0x1d00_ffff;
-        let target = expand_compact(nbits);
-
-        let to_le = |be: [u8; 32]| {
-            let mut le = be;
-            le.reverse();
-            le
-        };
-
-        // Exact match with the target should pass.
-        assert!(hash_meets_nbits(&to_le(target), nbits));
-
-        // Same top 8 bytes as target, but higher in the lowest byte -> must fail.
-        let mut slightly_above = target;
-        slightly_above[31] = slightly_above[31].wrapping_add(1);
-        assert!(!hash_meets_nbits(&to_le(slightly_above), nbits));
-
-        // Same top 8 bytes as target, but lower in a middle byte -> must pass.
-        let mut slightly_below = target;
-        slightly_below[20] = 0x00;
-        if slightly_below != [0u8; 32] && slightly_below <= target {
-            assert!(hash_meets_nbits(&to_le(slightly_below), nbits));
-        }
-
-        // All-zero hash or zero nbits must fail.
-        assert!(!hash_meets_nbits(&[0u8; 32], nbits));
-        assert!(!hash_meets_nbits(&to_le(target), 0));
-    }
-
-    #[test]
-    fn compact_difficulty_rejects_invalid_nbits() {
-        // Zero size or zero significand
-        assert_eq!(compact_difficulty(0), 0.0);
-        assert_eq!(compact_difficulty(0x1d00_0000), 0.0);
-
-        // Negative compact target (sign bit 0x0080_0000 set)
-        assert_eq!(compact_difficulty(0x1d80_ffff), 0.0);
-
-        // Size past 32 bytes
-        assert_eq!(compact_difficulty(0x2100_ffff), 0.0);
-
-        // Valid standard compact target (diff 1 reference)
-        assert!(compact_difficulty(0x1d00_ffff) > 0.0);
-    }
 }

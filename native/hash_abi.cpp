@@ -14,7 +14,23 @@
 #include "vaim_log.h"
 #if VAIM_HAS_AES
 #include "cpu_single.h"
+#if defined(__aarch64__)
+#include "cpu_single_a53.h"
+#include "cpu_single_a72.h"
 #endif
+using VaimSingleBatchFn = uint32_t (*)(const VaimSingleJob*);
+using VaimSingleAcceptFn = int (*)(const VaimSingleJob*);
+#else
+using VaimSingleBatchFn = uint32_t (*)(const void*);
+using VaimSingleAcceptFn = int (*)(const void*);
+#endif
+
+// Rust Shape in src/hash.rs uses these values.
+enum VaimCpuShape {
+    VAIM_CPU_STOCK = 0,
+    VAIM_CPU_LANES = 1,
+    VAIM_CPU_SINGLE = 2
+};
 
 #include <atomic>
 #include <cstdint>
@@ -132,19 +148,15 @@ struct VaimHasher {
     VaimLanes* lanes;
     int lanes_off;
     // 1 when every lane slot holds a clean copy of hashKey. A new job, a new
-    // lanes object, or a switch to or from stock or single clears it.
-    // One-nonce hashing restores hashKey and leaves the slots clean, so it
-    // does not clear this.
+    // lanes object, or a mode change clears it. One-nonce hashing restores
+    // hashKey and leaves the slots clean, so it does not clear this.
     int lanes_key_loaded;
     // 0 asks for the process-wide width. 8..VAIM_LANES_MAX is this worker's
     // share of the cache it is pinned to.
     int lanes_width;
-    // 1 runs the vendored clhasher: its lanes walk on the AES path, one
-    // nonce at a time otherwise. 0 uses the lanes path.
-    int stock;
-    // 1 runs one nonce at a time on vaim's AES path. Mutually exclusive
-    // with stock. 0 uses lanes or stock.
-    int single;
+    // Which walk the next batch runs. Lanes is the default. Stock runs the
+    // vendored groups. Single runs one nonce through single_batch.
+    int shape;
     // Lane state for stock groups. Null until the first stock batch that can
     // use it. stock_lanes_off sticks after an allocation failure.
     verus_mine_lanes* stock_lanes;
@@ -152,6 +164,11 @@ struct VaimHasher {
     // 1 selects the portable clhash and the portable keyed Haraka. The final
     // digest still keeps only bytes 24..31, matching the AES share limb.
     int portable;
+#if VAIM_HAS_AES
+    // Batch for the single shape. Null until that mode is set. The batch
+    // calls it. It does not pick a kernel.
+    VaimSingleBatchFn single_batch;
+#endif
     std::atomic<int32_t> stop;
 
     VaimHasher()
@@ -168,11 +185,13 @@ struct VaimHasher {
           lanes_off(0),
           lanes_key_loaded(0),
           lanes_width(0),
-          stock(0),
-          single(0),
+          shape(VAIM_CPU_LANES),
           stock_lanes(nullptr),
           stock_lanes_off(0),
           portable(0),
+#if VAIM_HAS_AES
+          single_batch(nullptr),
+#endif
           stop(0) {}
 };
 
@@ -261,6 +280,27 @@ int vaim_lanes_run(VaimLanes*, const VaimLanesIn*) { return 0; }
 
 #if VAIM_HAS_AES
 extern "C" void haraka512_keyed_hi64(unsigned char* out, const unsigned char* in, const u128* rc);
+
+static void fill_single_job(VaimHasher* h, VaimSingleJob* job, uint64_t first, uint32_t count,
+                            uint64_t target_limb, vaim_single_share_fn on_share, void* user,
+                            uint32_t* shares) {
+    job->base = h->base;
+    job->fill1 = reinterpret_cast<const unsigned char*>(&h->fill1);
+    job->shuf2 = reinterpret_cast<const unsigned char*>(&h->shuf2);
+    job->ch = h->ch;
+    job->counter_at = h->counter_at;
+    job->hash_key = h->hashKey;
+    job->move_scratch = h->pMoveScratch;
+    job->ofs = h->ofs;
+    job->key_mask = h->vh->vclh.keyMask;
+    job->first = first;
+    job->count = count;
+    job->target_limb = target_limb;
+    job->stop = &h->stop;
+    job->on_share = on_share;
+    job->user = user;
+    job->shares = shares;
+}
 #endif
 
 extern "C" {
@@ -452,7 +492,7 @@ static bool standard_lanes_key(const VaimHasher* h) {
 #endif
 
 static VaimLanes* ensure_lanes(VaimHasher* h) {
-    if (h->stock || h->single || h->portable) {
+    if (h->shape != VAIM_CPU_LANES || h->portable) {
         return nullptr;
     }
 #if !VAIM_HAS_LANES
@@ -487,7 +527,7 @@ static VaimLanes* ensure_lanes(VaimHasher* h) {
 // Stock groups on the AES path. Null for portable, without the AES clhasher,
 // and after an allocation failure.
 static verus_mine_lanes* ensure_stock_lanes(VaimHasher* h) {
-    if (!h->stock || h->portable) {
+    if (h->shape != VAIM_CPU_STOCK || h->portable) {
         return nullptr;
     }
 #if !VAIM_HAS_AES
@@ -523,31 +563,52 @@ void vaim_hasher_set_lanes_width(VaimHasher* h, int width) {
     h->lanes_width = width;
 }
 
-// 1 selects the vendored clhasher. 0 keeps the lanes path. Call this before
-// the first batch. A lanes batch already built stays allocated until the hasher
-// is freed, and later batches skip it while stock is set.
-void vaim_hasher_set_stock(VaimHasher* h, int on) {
+// Names the walk for the next batch. Call this before the first batch.
+// A lanes batch already built stays allocated until the hasher is freed,
+// and later batches skip it while another shape is set. A null single
+// function is the shared walk. Single without the AES objects runs stock.
+void vaim_hasher_set_mode(VaimHasher* h, int shape, VaimSingleBatchFn batch) {
     if (!h) {
         return;
     }
-    h->stock = on ? 1 : 0;
-    h->single = 0;
+    if (shape != VAIM_CPU_STOCK && shape != VAIM_CPU_LANES && shape != VAIM_CPU_SINGLE) {
+        shape = VAIM_CPU_LANES;
+    }
+#if !VAIM_HAS_AES
+    if (shape == VAIM_CPU_SINGLE) {
+        shape = VAIM_CPU_STOCK;
+    }
+    (void)batch;
+#endif
+    h->shape = shape;
+#if VAIM_HAS_AES
+    if (shape == VAIM_CPU_SINGLE) {
+        h->single_batch = batch ? batch : vaim_single_batch;
+    } else {
+        h->single_batch = nullptr;
+    }
+#endif
     // Stock groups and the single path use hashKey too. The next lanes
     // batch copies it again.
     h->lanes_key_loaded = 0;
 }
 
-// 1 selects the one-nonce AES path. Later batches skip lanes and stock
-// while single is set. Those objects stay allocated until the hasher is freed.
-void vaim_hasher_set_single(VaimHasher* h, int on) {
-    if (!h) {
-        return;
+// 1 when the prepared key matches the shared walk through `accept`.
+// 0 when the kernel is absent or the check fails. The mismatch line is
+// logged by the kernel.
+int vaim_hasher_check_single(VaimHasher* h, VaimSingleAcceptFn accept) {
+#if VAIM_HAS_AES
+    if (!accept || !h || !h->vh || !h->hashKey || h->portable || !IsCPUVerusOptimized() || !standard_lanes_key(h)) {
+        return 0;
     }
-    h->single = on ? 1 : 0;
-    if (h->single) {
-        h->stock = 0;
-    }
-    h->lanes_key_loaded = 0;
+    VaimSingleJob job{};
+    fill_single_job(h, &job, 0, 2, 0, nullptr, nullptr, nullptr);
+    return accept(&job);
+#else
+    (void)h;
+    (void)accept;
+    return 0;
+#endif
 }
 
 // 1 when the next single batch can use the AES path. Does not change mode.
@@ -628,29 +689,15 @@ uint32_t vaim_hasher_batch(VaimHasher* h, uint64_t start_nonce, uint32_t count,
     std::memcpy(target_limbs, target, 32);
 
 #if VAIM_HAS_AES
-    if (h->single && !h->portable && IsCPUVerusOptimized() && standard_lanes_key(h)) {
+    if (h->shape == VAIM_CPU_SINGLE && !h->portable && IsCPUVerusOptimized() && standard_lanes_key(h)) {
         if (h->stop.load(std::memory_order_relaxed)) {
             return 0;
         }
         uint32_t shares = 0;
-        VaimSingleJob job;
-        job.base = h->base;
-        job.fill1 = reinterpret_cast<const unsigned char*>(&h->fill1);
-        job.shuf2 = reinterpret_cast<const unsigned char*>(&h->shuf2);
-        job.ch = h->ch;
-        job.counter_at = h->counter_at;
-        job.hash_key = h->hashKey;
-        job.move_scratch = h->pMoveScratch;
-        job.ofs = h->ofs;
-        job.key_mask = h->vh->vclh.keyMask;
-        job.first = start_nonce;
-        job.count = count;
-        job.target_limb = target_limbs[3];
-        job.stop = &h->stop;
-        job.on_share = on_share;
-        job.user = user;
-        job.shares = &shares;
-        const uint32_t ran = vaim_single_batch(&job);
+        VaimSingleJob job{};
+        fill_single_job(h, &job, start_nonce, count, target_limbs[3], on_share, user, &shares);
+        VaimSingleBatchFn batch = h->single_batch ? h->single_batch : vaim_single_batch;
+        const uint32_t ran = batch(&job);
         if (shares_out) {
             *shares_out = shares;
         }

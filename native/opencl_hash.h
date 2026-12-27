@@ -24,6 +24,34 @@ void vaim_gpu_set_enabled(int on);
 // it, ignoring case. The next list or open uses this choice.
 void vaim_gpu_set_platform(const char* name);
 
+// Empty or null keeps VAIM_OPENCL_MODE.
+// An empty VAIM_OPENCL_MODE measures each GPU on the next open.
+// single, lanes, or sparse select that kernel for every GPU.
+// A kernel that cannot launch uses single when single matches the CPU.
+void vaim_gpu_set_mode(const char* name);
+
+// Mode for one listed device on the next open. -1 measures that device.
+// 0, 1, and 2 are single, lanes, and sparse.
+// An explicit mode or VAIM_OPENCL_MODE applies to every GPU and ignores this.
+void vaim_gpu_set_device_mode(uint32_t index, int mode);
+
+// The auto-tune choice for an opened slot. Returns 1 when auto-tune chose it.
+// `mode_out` is 0, 1, or 2. `rates` is single, lanes, sparse, and 0 when that
+// kernel was not timed. `measured` is 1 when this open timed the device.
+// `platform` receives the platform name.
+int vaim_gpu_tune_result(int slot, int* mode_out, double* rates, int rate_n, int* measured,
+                         char* platform, size_t platform_len);
+
+// 1 times single, lanes, and sparse after the limb check when a mode was set.
+// Automatic selection times each kernel once and does not bench again.
+// A negative value keeps VAIM_OPENCL_BENCH. 0 turns the bench off.
+void vaim_gpu_set_bench(int on);
+
+// 0 keeps VAIM_OPENCL_BATCH, which defaults to 131072 and shrinks to fit.
+// A power of two from 65536 through 2097152 is the largest batch the next
+// open will try. A size the device cannot hold in one buffer steps down.
+void vaim_gpu_set_batch(uint32_t nonces);
+
 // Copies the last check or open failure. Returns 1 when a message is stored.
 int vaim_gpu_check_message(char* out, size_t len);
 
@@ -34,9 +62,9 @@ int vaim_gpu_check_message(char* out, size_t len);
 // every row. A -1 leaves the buffer empty.
 int vaim_gpu_list(char* lines, size_t len);
 
-// Open the requested 0-based devices. A null list or a count of 0 opens the
-// first usable GPU. Each device that matches the CPU limb becomes one slot,
-// in request order.
+// Open the requested 0-based devices. A null list or a count of 0 opens every
+// listed GPU, up to 8. Each device that matches the CPU limb becomes one slot,
+// in request order. Per-device modes set before this call are consumed here.
 // `lines` receives one row per listed GPU:
 //   index \t name \t pci \t slot \n
 // `slot` starts at 0, or -1 when that GPU was not selected.

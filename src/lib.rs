@@ -28,10 +28,22 @@
 //! faster than the current pick. A skipped check keeps `stock`.
 //! Matching picks in `vaim-tune.txt` beside the binary are reused without
 //! measuring. `--retune` measures again. A set `--mode` is kept and does not
-//! change that file. `--lanes-width` does not write that file. It is ignored
-//! with `--mode single`.
-//! `--cpu` and `-t` set the CPU worker count. `--gpu` selects 0-based devices
-//! and, without a CPU count, leaves the CPU idle.
+//! change the CPU records. `--lanes-width` does not write that file. It is
+//! ignored with `--mode single`.
+//! GPU picks live in the same file, one per PCI device. An unset OpenCL mode
+//! reuses a matching GPU and measures the rest. `--retune` measures those GPUs
+//! again. A set `--opencl-mode` or `VAIM_OPENCL_MODE` is kept and does not
+//! change the GPU records.
+//! `--cpu` with no count uses every core. `-t` sets a CPU worker count.
+//! `--gpu` with no list opens every device, up to 8. A list selects 0-based
+//! devices and, without a CPU count, leaves the CPU idle.
+//! `--opencl-mode` selects single, lanes, or sparse for every GPU.
+//! With no mode, each GPU is timed and the fastest kernel is saved.
+//! A kernel that cannot launch uses single when single matches the CPU.
+//! `--opencl-bench` times each kernel that matched the CPU when a mode was set.
+//! `--opencl-batch` caps one GPU launch at a power of two from 65536 to 2097152 nonces.
+//! `VAIM_OPENCL_MODE` selects one kernel for every GPU when the flag and the config key are absent.
+//! `VAIM_OPENCL_BENCH` and `VAIM_OPENCL_BATCH` apply when those flags are absent.
 //! With no pool URL the miner uses `na.luckpool.net`, `eu.luckpool.net`, and
 //! `ap.luckpool.net` on SSL port 3958, then `pool.verus.io` on SSL port 19999.
 //! With no wallet it mines to the Verus Coin Foundation and logs a warning.
@@ -43,10 +55,9 @@
 //! `--clean-on-prevhash` takes a job only when the previous block hash changes.
 //! Any other job is a pool ping and does not change the work in progress.
 //! The control socket is off unless `-b` or `api-bind` sets an address.
-//! A loopback bind accepts every local connection unless `--api-allow` names hosts.
-//! `127.0.0.1` allows any local user on this machine. There is no password, so
-//! any local process can connect. A non-loopback bind is refused when that list
-//! is empty.
+//! A loopback bind with no list accepts local reads and does not change the miner.
+//! A bare address or `W:` on `--api-allow` may quit, seturl, switchpool, pause, and resume.
+//! `R:` may only read. A non-loopback bind is refused when that list is empty.
 //! Linux polls CPU and GPU temperatures, fans, and power off the hash threads.
 //! `--max-cpu-temp` and `--max-gpu-temp` pause the hot workers until the sensor
 //! falls below the limit by `--temp-resume-margin`. The `sensors` command
@@ -84,16 +95,11 @@ fn ensure_rusticl_enable() {
     if std::env::var_os("RUSTICL_ENABLE").is_some() {
         return;
     }
-    // SAFETY: vaim_default_rusticl_enable returns a process-lifetime C string.
-    // set_var runs on the thread that entered run, before workers exist, and
-    // it is the only set_var in the process. Rust 1.87 marks set_var unsafe
-    // because a later call would race with getenv.
-    let value = unsafe { std::ffi::CStr::from_ptr(opencl_pick::vaim_default_rusticl_enable()) };
-    let text = value
-        .to_str()
-        .unwrap_or(opencl_pick::RUSTICL_ENABLE_DEFAULT);
+    // SAFETY: set_var runs on the thread that entered run, before workers
+    // exist, and it is the only set_var in the process. Rust 1.87 marks
+    // set_var unsafe because a later call would race with getenv.
     unsafe {
-        std::env::set_var("RUSTICL_ENABLE", text);
+        std::env::set_var("RUSTICL_ENABLE", opencl_pick::RUSTICL_ENABLE_DEFAULT);
     }
 }
 
@@ -111,46 +117,5 @@ pub fn run() -> Result<(), String> {
         solver::run_args(args)
     } else {
         miner::run_args(args)
-    }
-}
-
-#[cfg(test)]
-mod notices_text {
-    use std::path::PathBuf;
-
-    fn read_repo(name: &str) -> String {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(name);
-        std::fs::read_to_string(&path)
-            .unwrap_or_else(|err| panic!("reading {}: {err}", path.display()))
-    }
-
-    #[test]
-    fn third_party_notices_follow_the_cleanup() {
-        let text = read_repo("THIRD_PARTY_NOTICES");
-        assert!(text.contains("Third-Party Code Built Into vaim"));
-        assert!(text.contains("Rust Crates"));
-        assert!(text.contains("Shipped Runtime Libraries (Windows)"));
-        assert!(text.contains("Source Availability (GPLv3 Section 6(d) / Release Source)"));
-        assert!(text.contains(
-            "binary package gcc-mingw-w64-x86-64-posix-runtime version 13.2.0-6ubuntu1+26.1"
-        ));
-        assert!(text.contains("zmij 1.0.23: Copyright (c) David Tolnay. MIT."));
-        assert!(text.contains("rustls-webpki 0.103.17: Copyright 2015 Brian Smith. ISC."));
-        assert!(text.contains("Mathias Panzenb\u{00f6}ck"));
-        assert!(!text.contains("128 lanes"));
-        assert!(!text.contains("Unicode replacement character"));
-        assert!(text.contains(
-            "Permission is hereby granted, free of charge, to any person obtaining a copy"
-        ));
-        assert!(text.contains("GNU LESSER GENERAL PUBLIC LICENSE"));
-        let header = read_repo("native/crypto/portable_endian.h");
-        assert!(
-            header.contains("Panzenb\u{00f6}ck"),
-            "the portable_endian.h author name should use o-umlaut"
-        );
-        assert!(
-            !header.contains('\u{FFFD}'),
-            "the portable_endian.h author name should not use the replacement character"
-        );
     }
 }

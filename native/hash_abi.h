@@ -24,5 +24,4 @@ void vaim_hasher_hash_one(VaimHasher* hasher, uint32_t nonce, uint8_t out[32]);
 uint64_t vaim_hasher_intermediate(VaimHasher* hasher, uint32_t nonce);
 int vaim_hasher_export_job(const VaimHasher* hasher, uint8_t block[64], uint8_t key[VAIM_KEY_BYTES],
                            uint32_t* counter_at);
-const char* vaim_default_rusticl_enable(void);
 }

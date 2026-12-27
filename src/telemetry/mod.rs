@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use crate::log::round3;
+
 #[cfg(target_os = "linux")]
 mod sysfs;
 
@@ -793,10 +795,6 @@ fn rounded_c(temp: f32) -> i32 {
 
 fn round1(value: f32) -> f64 {
     (f64::from(value) * 10.0).round() / 10.0
-}
-
-fn round3(value: f64) -> f64 {
-    (value * 1000.0).round() / 1000.0
 }
 
 fn json_temp(value: Option<f32>) -> Value {

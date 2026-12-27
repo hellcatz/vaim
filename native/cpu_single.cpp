@@ -9,7 +9,8 @@
 // Changes from that walk: the job base stays in four vector registers, the
 // AArch64 path uses NEON multiply, fused AES, a known-valid table lookup,
 // and PMULL, and the x86_64 path uses SSE, AES-NI, and PCLMUL. The keyed
-// final is vaim's haraka512_keyed_hi64.
+// final is vaim's haraka512_keyed_hi64. Cortex-A53 and Cortex-A72 batches
+// live in their own files and are not called from this walk.
 
 #include "cpu_single.h"
 #include "verus_hash.h"
@@ -160,6 +161,104 @@ VAIM_INLINE __m128i set_last_byte(__m128i v, unsigned char byte) {
     return _mm_or_si128(_mm_andnot_si128(mask, v), placed);
 }
 
+// aarch64 keeps the branched cases below. The both-arms blend gained about
+// 8% on Skylake-X and cost about 0.1 MH/s on the RockPro64.
+#if !defined(__aarch64__)
+// Same scalar high multiply as the stock lanes remainder. A __int128 product
+// here was widened to 256-bit multiply on the grouped walk and dropped the
+// Skylake-X clock. One nonce stays on mulq.
+VAIM_INLINE uint64_t mulhi_u64(uint64_t a, uint64_t b) {
+#if defined(__x86_64__)
+    uint64_t hi;
+    uint64_t lo;
+    __asm__("mulq %2" : "=a"(lo), "=d"(hi) : "r"(b), "0"(a) : "cc");
+    return hi;
+#else
+    return static_cast<uint64_t>((static_cast<unsigned __int128>(a) * b) >> 64);
+#endif
+}
+
+VAIM_INLINE int32_t signedremainder(int64_t dividend, uint64_t divisor_size, uint64_t reciprocal) {
+    const uint64_t sign = static_cast<uint64_t>(dividend >> 63);
+    const uint64_t dividend_size = (static_cast<uint64_t>(dividend) ^ sign) - sign;
+    const uint64_t quotient = mulhi_u64(dividend_size, reciprocal);
+    uint64_t remainder = dividend_size - quotient * divisor_size;
+    remainder -= divisor_size & (0 - static_cast<uint64_t>(remainder >= divisor_size));
+    return static_cast<int32_t>((remainder ^ sign) - sign);
+}
+
+VAIM_INLINE __m128i selectbits(__m128i when_clear, __m128i when_set, uint64_t bit) {
+    const __m128i mask = _mm_set1_epi64x(-static_cast<int64_t>(bit));
+    return _mm_xor_si128(when_clear, _mm_and_si128(_mm_xor_si128(when_clear, when_set), mask));
+}
+
+VAIM_INLINE __m128i choose(__m128i when_clear, __m128i when_set, __m128i mask) {
+    return _mm_xor_si128(when_clear, _mm_and_si128(_mm_xor_si128(when_clear, when_set), mask));
+}
+
+#if !defined(__clang__) && !defined(__aarch64__)
+VAIM_INLINE __m128i choosesign(__m128i when_clear, __m128i when_set, __m128i sign) {
+    return _mm_castpd_si128(
+        _mm_blendv_pd(_mm_castsi128_pd(when_clear), _mm_castsi128_pd(when_set), _mm_castsi128_pd(sign)));
+}
+
+VAIM_INLINE __m128i choosebit(__m128i when_clear, __m128i when_set, __m128i selector, int bit) {
+    return choosesign(when_clear, when_set, _mm_slli_epi64(selector, 63 - bit));
+}
+#else
+VAIM_INLINE __m128i selectorbit(__m128i selector, int bit) {
+    return _mm_cmpgt_epi64(_mm_setzero_si128(), _mm_slli_epi64(selector, 63 - bit));
+}
+
+VAIM_INLINE __m128i choosebit(__m128i when_clear, __m128i when_set, __m128i selector, int bit) {
+    return choose(when_clear, when_set, selectorbit(selector, bit));
+}
+#endif
+
+// Both arms of one case-14 step. The selector bit is data-dependent, so the
+// lanes walk blends the carryless product with the AES mix instead of branching.
+VAIM_INLINE void aesclmulround(
+    __m128i& acc, uint64_t selector, __m128i buf, __m128i pair, const __m128i*& round_key,
+    uint64_t& aes_at, uint64_t round) {
+    const uint64_t clmul = (selector >> (28 + round)) & 1;
+    const __m128i onekey = _mm_load_si128(round_key);
+    round_key += 1;
+
+    const __m128i add1 = _mm_xor_si128(onekey, round & 1 ? buf : pair);
+    const __m128i clprod1 = clmul_lo_hi(add1);
+
+    __m128i temp1 = _mm_aesenc_si128(onekey, round_key[aes_at]);
+    __m128i temp2 = _mm_aesenc_si128(round & 1 ? pair : buf, round_key[aes_at + 1]);
+    temp1 = _mm_aesenc_si128(temp1, round_key[aes_at + 2]);
+    temp2 = _mm_aesenc_si128(temp2, round_key[aes_at + 3]);
+    const __m128i mixed = _mm_xor_si128(_mm_unpacklo_epi32(temp1, temp2), _mm_unpackhi_epi32(temp1, temp2));
+
+    const __m128i wide = _mm_set1_epi64x(static_cast<int64_t>(selector));
+    acc = _mm_xor_si128(acc, choosebit(mixed, clprod1, wide, 28 + static_cast<int>(round)));
+    aes_at += (clmul ^ 1) << 2;
+}
+
+// Both arms of one case-18 step. The remainder uses the lanes reciprocal.
+VAIM_INLINE void moduloclmulround(
+    __m128i& acc, __m128i& onekey, uint64_t selector, __m128i buf, __m128i pair, const __m128i*& round_key,
+    uint64_t divisor_size, uint64_t reciprocal, uint64_t round, const MulHrs& hrs) {
+    const __m128i key = _mm_load_si128(round_key);
+    round_key += 1;
+
+    const __m128i dividend_key = _mm_xor_si128(key, round & 1 ? buf : pair);
+    const __m128i remainder = from_i32(signedremainder(low_i64(dividend_key), divisor_size, reciprocal));
+
+    const __m128i add1 = _mm_xor_si128(key, round & 1 ? pair : buf);
+    const __m128i clmul_key = clmul_lo_hi(add1);
+    const __m128i clprod2 = mulhrs(acc, clmul_key, hrs);
+
+    const __m128i wide = _mm_set1_epi64x(static_cast<int64_t>(selector));
+    const int bit = 28 + static_cast<int>(round);
+    acc = _mm_xor_si128(acc, choosebit(clprod2, remainder, wide, bit));
+    onekey = choosebit(clmul_key, dividend_key, wide, bit);
+}
+#endif
+
 // The base stays in registers. The stack image exists only so a runtime
 // counter offset can be written without a 64-byte copy from the job.
 VAIM_INLINE void place_nonce(__m128i& w0, __m128i& w1, __m128i& w2, uint32_t at, uint32_t nonce) {
@@ -181,13 +280,27 @@ VAIM_INLINE const __m128i* other_buf(const __m128i* pbuf, uint64_t selector) {
     return pbuf - (((selector & 1) << 1) - 1);
 }
 
-VAIM_INLINE uint64_t single_clhash(
+#if defined(__aarch64__) && !defined(__clang__)
+// g++ refuses to copy an always_inline function that takes a label address.
+// The call stays once per hash, which is the measured shape.
+__attribute__((noinline))
+#else
+VAIM_INLINE
+#endif
+uint64_t single_clhash(
     __m128i* key, const __m128i buf[4], uint64_t key_mask, __m128i** touched, const MulHrs& hrs) {
     const __m128i pbuf_copy[4] = {
         _mm_xor_si128(buf[0], buf[2]), _mm_xor_si128(buf[1], buf[3]), buf[2], buf[3]};
     key_mask >>= 4;
     __m128i acc = _mm_load_si128(key + (key_mask + 2));
     const __m128i length = clmul_lo_hi(_mm_set_epi64x(1024, 64));
+#if defined(__aarch64__)
+    // The case bits are random. A comparison tree misses two or three times
+    // a round on the A53 and the A72. These labels are one indirect branch.
+    const void* const case_labels[] = {
+        &&case_00, &&case_04, &&case_08, &&case_0c, &&case_10, &&case_14, &&case_18, &&case_1c,
+    };
+#endif
 
     for (int64_t round = 0; round < 32; ++round) {
         const uint64_t selector = static_cast<uint64_t>(low_i64(acc));
@@ -198,8 +311,19 @@ VAIM_INLINE uint64_t single_clhash(
         const __m128i* pbuf = pbuf_copy + (selector & 3);
         const __m128i* other = other_buf(pbuf, selector);
 
+#if defined(__aarch64__)
+        goto *case_labels[(selector >> 2) & 7];
+#define VAIM_NEXT goto round_tail
+#else
         switch (selector & 0x1c) {
-        case 0: {
+#define VAIM_NEXT break
+#endif
+#if defined(__aarch64__)
+        case_00:
+#else
+        case 0:
+#endif
+        {
             const __m128i temp1 = _mm_load_si128(prandex);
             const __m128i temp2 = _mm_load_si128(other);
             const __m128i add1 = _mm_xor_si128(temp1, temp2);
@@ -210,9 +334,14 @@ VAIM_INLINE uint64_t single_clhash(
             const __m128i temp22 = _mm_load_si128(pbuf);
             acc = _mm_xor_si128(clmul_lo_hi(_mm_xor_si128(temp12, temp22)), acc);
             _mm_store_si128(prandex, _mm_xor_si128(mulhrs(acc, temp12, hrs), temp12));
-            break;
+            VAIM_NEXT;
         }
-        case 4: {
+#if defined(__aarch64__)
+        case_04:
+#else
+        case 4:
+#endif
+        {
             const __m128i temp1 = _mm_load_si128(prand);
             const __m128i temp2 = _mm_load_si128(pbuf);
             acc = _mm_xor_si128(clmul_lo_hi(_mm_xor_si128(temp1, temp2)), acc);
@@ -223,9 +352,14 @@ VAIM_INLINE uint64_t single_clhash(
             const __m128i temp22 = _mm_load_si128(other);
             acc = _mm_xor_si128(_mm_xor_si128(temp12, temp22), acc);
             _mm_store_si128(prand, _mm_xor_si128(mulhrs(acc, temp12, hrs), temp12));
-            break;
+            VAIM_NEXT;
         }
-        case 8: {
+#if defined(__aarch64__)
+        case_08:
+#else
+        case 8:
+#endif
+        {
             const __m128i temp1 = _mm_load_si128(prandex);
             const __m128i temp2 = _mm_load_si128(pbuf);
             acc = _mm_xor_si128(_mm_xor_si128(temp1, temp2), acc);
@@ -237,9 +371,10 @@ VAIM_INLINE uint64_t single_clhash(
             acc = _mm_xor_si128(clmul_lo_hi(add12), acc);
             acc = _mm_xor_si128(clmul_lo_hi(temp22), acc);
             _mm_store_si128(prandex, _mm_xor_si128(mulhrs(acc, temp12, hrs), temp12));
-            break;
+            VAIM_NEXT;
         }
-        case 0xc: {
+#if defined(__aarch64__)
+        case_0c: {
             const __m128i temp1 = _mm_load_si128(prand);
             const __m128i temp2 = _mm_load_si128(other);
             const int32_t divisor = static_cast<int32_t>(static_cast<uint32_t>(selector));
@@ -261,9 +396,39 @@ VAIM_INLINE uint64_t single_clhash(
                 _mm_store_si128(prand, tempb3);
                 acc = _mm_xor_si128(_mm_load_si128(pbuf), acc);
             }
-            break;
+            VAIM_NEXT;
         }
-        case 0x10: {
+#else
+        case 0xc: {
+            const __m128i rand = _mm_load_si128(prand);
+            const __m128i randex = _mm_load_si128(prandex);
+            const __m128i buf = _mm_load_si128(pbuf);
+            const __m128i pair = _mm_load_si128(other);
+            const int32_t divisor = static_cast<int32_t>(static_cast<uint32_t>(selector));
+            acc = _mm_xor_si128(_mm_xor_si128(rand, pair), acc);
+            const int64_t dividend = low_i64(acc);
+            acc = _mm_xor_si128(from_i32(static_cast<int32_t>(dividend % divisor)), acc);
+            const __m128i new_randex = _mm_xor_si128(mulhrs(acc, rand, hrs), rand);
+            _mm_store_si128(prandex, new_randex);
+
+            const __m128i add12 = _mm_xor_si128(randex, buf);
+            const __m128i clprod12 = clmul_lo_hi(add12);
+            const __m128i clprod22 = clmul_lo_hi(buf);
+            const __m128i odd_acc = _mm_xor_si128(clprod22, _mm_xor_si128(clprod12, acc));
+            const __m128i odd_rand = _mm_xor_si128(mulhrs(odd_acc, randex, hrs), randex);
+            const __m128i even_acc = _mm_xor_si128(buf, acc);
+            const uint64_t odd = static_cast<uint64_t>(dividend) & 1u;
+            _mm_store_si128(prand, selectbits(randex, odd_rand, odd));
+            acc = selectbits(even_acc, odd_acc, odd);
+            VAIM_NEXT;
+        }
+#endif
+#if defined(__aarch64__)
+        case_10:
+#else
+        case 0x10:
+#endif
+        {
             __m128i temp1 = _mm_load_si128(other);
             __m128i temp2 = _mm_load_si128(pbuf);
             aes2(temp1, temp2, prand, 0);
@@ -277,9 +442,10 @@ VAIM_INLINE uint64_t single_clhash(
             const __m128i tempa4 = _mm_load_si128(prandex);
             _mm_store_si128(prandex, _mm_xor_si128(tempa1, mulhrs(acc, tempa1, hrs)));
             _mm_store_si128(prand, tempa4);
-            break;
+            VAIM_NEXT;
         }
-        case 0x14: {
+#if defined(__aarch64__)
+        case_14: {
             __m128i* rc = prand;
             uint64_t rounds = selector >> 61;
             uint64_t aes_at = 0;
@@ -302,9 +468,9 @@ VAIM_INLINE uint64_t single_clhash(
             const __m128i tempa4 = _mm_load_si128(prandex);
             _mm_store_si128(prandex, _mm_xor_si128(tempa1, mulhrs(acc, tempa1, hrs)));
             _mm_store_si128(prand, tempa4);
-            break;
+            VAIM_NEXT;
         }
-        case 0x18: {
+        case_18: {
             __m128i* rc = prand;
             uint64_t rounds = selector >> 61;
             __m128i onekey = _mm_setzero_si128();
@@ -326,9 +492,50 @@ VAIM_INLINE uint64_t single_clhash(
             const __m128i saved = _mm_load_si128(prandex);
             _mm_store_si128(prandex, onekey);
             _mm_store_si128(prand, _mm_xor_si128(saved, acc));
-            break;
+            VAIM_NEXT;
         }
-        case 0x1c: {
+#else
+        case 0x14: {
+            const __m128i rand = _mm_load_si128(prand);
+            const __m128i randex = _mm_load_si128(prandex);
+            const __m128i buf = _mm_load_si128(pbuf);
+            const __m128i pair = _mm_load_si128(other);
+            const __m128i* round_key = prand;
+            uint64_t rounds = selector >> 61;
+            uint64_t aes_at = 0;
+            do {
+                aesclmulround(acc, selector, buf, pair, round_key, aes_at, rounds);
+            } while (rounds--);
+            _mm_store_si128(prandex, _mm_xor_si128(rand, mulhrs(acc, rand, hrs)));
+            _mm_store_si128(prand, randex);
+            VAIM_NEXT;
+        }
+        case 0x18: {
+            const __m128i randex = _mm_load_si128(prandex);
+            const __m128i buf = _mm_load_si128(pbuf);
+            const __m128i pair = _mm_load_si128(other);
+            const int64_t divisor = static_cast<int32_t>(static_cast<uint32_t>(selector));
+            const uint64_t divisor_sign = static_cast<uint64_t>(divisor >> 63);
+            const uint64_t divisor_size = (static_cast<uint64_t>(divisor) ^ divisor_sign) - divisor_sign;
+            const uint64_t reciprocal = ~static_cast<uint64_t>(0) / divisor_size;
+            const __m128i* round_key = prand;
+            uint64_t rounds = selector >> 61;
+            __m128i onekey = _mm_setzero_si128();
+            do {
+                moduloclmulround(
+                    acc, onekey, selector, buf, pair, round_key, divisor_size, reciprocal, rounds, hrs);
+            } while (rounds--);
+            _mm_store_si128(prandex, onekey);
+            _mm_store_si128(prand, _mm_xor_si128(randex, acc));
+            VAIM_NEXT;
+        }
+#endif
+#if defined(__aarch64__)
+        case_1c:
+#else
+        case 0x1c:
+#endif
+        {
             const __m128i temp1 = _mm_load_si128(pbuf);
             const __m128i temp2 = _mm_load_si128(prandex);
             acc = _mm_xor_si128(clmul_lo_hi(_mm_xor_si128(temp1, temp2)), acc);
@@ -338,12 +545,17 @@ VAIM_INLINE uint64_t single_clhash(
             acc = _mm_xor_si128(tempa3, acc);
             acc = _mm_xor_si128(_mm_load_si128(other), acc);
             _mm_store_si128(prandex, _mm_xor_si128(mulhrs(acc, tempa3, hrs), tempa3));
-            break;
+            VAIM_NEXT;
         }
+#if !defined(__aarch64__)
         default:
             break;
         }
-
+#endif
+#undef VAIM_NEXT
+#if defined(__aarch64__)
+    round_tail:
+#endif
         const uint64_t pi = selector & 3;
         const __m128i p = pbuf_copy[pi];
         const __m128i q = pbuf_copy[pi ^ 1];
@@ -369,6 +581,23 @@ void refresh_slots(__m128i** slots, uint32_t ofs) {
 }
 
 }  // namespace
+
+#if defined(__aarch64__)
+// Clang passes MulHrs in a vector register when single_clhash has only
+// callers that own the value. That reschedules the walk. This forwarder
+// takes the reference, so the argument stays a pointer and the body stays
+// the measured one. The batch still calls single_clhash directly.
+__attribute__((noinline)) static uint64_t vaim_single_forward(
+    __m128i* key, const __m128i buf[4], uint64_t key_mask, __m128i** touched, const MulHrs& hrs) {
+    return single_clhash(key, buf, key_mask, touched, hrs);
+}
+
+// Outlined copy for the core kernels' self-check and an odd leftover nonce.
+extern "C" __attribute__((noinline)) uint64_t vaim_single_clhash(
+    __m128i* key, const __m128i buf[4], uint64_t key_mask, __m128i** touched) {
+    return vaim_single_forward(key, buf, key_mask, touched, mulhrs_state());
+}
+#endif
 
 uint32_t vaim_single_batch(const VaimSingleJob* job) {
     if (!job || !job->base || !job->hash_key || !job->move_scratch || !job->fill1 || !job->shuf2) {
