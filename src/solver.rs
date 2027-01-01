@@ -1,20 +1,20 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 hellcatz
 //! Stdin job loop. One process hashes one cpu id.
-//! Cpu 0 walks the whole 32-bit counter. Any other id keeps that value in
-//! the high byte so several processes can share a block. Every job is hashed
-//! as VerusHash 2.3. A solution version below 9 stops the process. A newer
-//! version is hashed and submitted as the pool sent it.
+//! Cpu 0 walks the whole 32-bit counter. Ids 1 through 254 keep that value
+//! in the high byte so several processes can share a block. A value above
+//! 254 is rejected. Every job is hashed as VerusHash 2.3. A solution version
+//! below 9 stops the process. A newer version is hashed and submitted as the
+//! pool sent it.
 
 use std::io::{self, BufRead, BufReader, Write};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::hash::{self, Hasher, StopFlag};
+use crate::error::{Error, ErrorKind};
+use crate::hash::{self, Hasher, StopHandle};
 use crate::job::{self, Job};
-use crate::log;
 use crate::stratum::AGENT;
 
 const POOLS: usize = 3;
@@ -28,13 +28,13 @@ enum Input {
     Eof,
 }
 
-pub fn run_args(args: Vec<String>) -> Result<(), String> {
-    match parse_args(args).map_err(|err| log::tag("config", err))? {
+pub fn run_args(args: Vec<String>) -> Result<(), Error> {
+    match parse_args(args).map_err(|err| err.or_component("config"))? {
         Cli::Help => {
             print_help();
             Ok(())
         }
-        Cli::Run(options) => run_solver(options).map_err(|err| log::tag("solver", err)),
+        Cli::Run(options) => run_solver(options).map_err(|err| err.or_component("solver")),
     }
 }
 
@@ -43,7 +43,7 @@ enum Cli {
     Run(Options),
 }
 
-fn parse_args<I>(args: I) -> Result<Cli, String>
+fn parse_args<I>(args: I) -> Result<Cli, Error>
 where
     I: IntoIterator<Item = String>,
 {
@@ -59,8 +59,13 @@ where
             i += 1;
             let value = args
                 .get(i)
-                .ok_or_else(|| log::fail("config", "Missing value for flag=--cpu"))?;
+                .ok_or_else(|| Error::config("Missing value for flag=--cpu"))?;
             cpu = parse_u32(value)?;
+            if cpu > 254 {
+                return Err(Error::config(format!(
+                    "Solver slot {cpu} is above 254; pass --cpu from 0 through 254"
+                )));
+            }
             i += 1;
             continue;
         }
@@ -80,20 +85,18 @@ where
             i += 1;
             continue;
         }
-        return Err(log::fail(
-            "config",
-            format!("Unknown argument arg={arg}; run vaim --solver --help"),
-        ));
+        return Err(Error::config(format!(
+            "Unknown argument arg={arg}; run vaim --solver --help"
+        )));
     }
     Ok(Cli::Run(Options { cpu }))
 }
 
-fn parse_u32(value: &str) -> Result<u32, String> {
+fn parse_u32(value: &str) -> Result<u32, Error> {
     value.parse::<u32>().map_err(|_| {
-        log::fail(
-            "config",
-            format!("Invalid number value={value}; pass --cpu with a whole number"),
-        )
+        Error::config(format!(
+            "Invalid number value={value}; pass --cpu with a whole number"
+        ))
     })
 }
 
@@ -105,7 +108,7 @@ fn help_text() -> String {
          \n\
            -h, --help              show this help\n\
            --no-color              plain console text\n\
-           --cpu N                 0 walks the whole counter; 1..=254 keep that high byte\n"
+           --cpu N                 0 through 254; 0 walks the whole counter, and 1..=254 keep that high byte\n"
     )
 }
 
@@ -113,64 +116,29 @@ fn print_help() {
     println!("{}", help_text());
 }
 
-/// The reader calls `set` from another thread. `detach` clears the pointer
-/// under the same lock before the hasher is freed, so that call cannot
-/// touch a freed hasher. The reader is not joined: it blocks on stdin, and
-/// a join would keep the process running.
-struct ReaderStop {
-    flag: Mutex<Option<StopFlag>>,
-}
-
-impl ReaderStop {
-    fn new(hasher: &Hasher) -> Self {
-        Self {
-            flag: Mutex::new(Some(StopFlag::from_hasher(hasher))),
-        }
-    }
-
-    fn set(&self, stop: bool) {
-        let guard = self
-            .flag
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(flag) = guard.as_ref() {
-            flag.set(stop);
-        }
-    }
-
-    fn detach(&self) {
-        let mut guard = self
-            .flag
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = None;
-    }
-}
-
-struct ReleaseStop<'a>(&'a ReaderStop);
-
-impl Drop for ReleaseStop<'_> {
-    fn drop(&mut self) {
-        self.0.detach();
-    }
-}
-
-fn run_solver(options: Options) -> Result<(), String> {
+fn run_solver(options: Options) -> Result<(), Error> {
     let mut jobs = [Job::default(), Job::default(), Job::default()];
     let mut hasher = Hasher::new()?;
-    let stop = Arc::new(ReaderStop::new(&hasher));
-    // Drop clears the stop pointer before `hasher` is freed, including on `?`.
-    let _release = ReleaseStop(&stop);
-    let incoming = spawn_reader(Arc::clone(&stop));
+    // The guard is declared after `hasher`, so drop clears the reader
+    // pointer before the hasher is freed, including on `?`.
+    let (stop, reader_stop) = hash::StopGuard::local(&hasher);
+    let incoming = spawn_reader(reader_stop)?;
 
     // The greeting is the first protocol line.
     {
         let mut ready = io::stdout().lock();
-        writeln!(ready, "VAIM ready")
-            .map_err(|err| format!("Cannot write the solver protocol: {err}"))?;
-        ready
-            .flush()
-            .map_err(|err| format!("Cannot write the solver protocol: {err}"))?;
+        writeln!(ready, "VAIM ready").map_err(|err| {
+            Error::bare(
+                ErrorKind::Io,
+                format!("Cannot write the solver protocol: {err}"),
+            )
+        })?;
+        ready.flush().map_err(|err| {
+            Error::bare(
+                ErrorKind::Io,
+                format!("Cannot write the solver protocol: {err}"),
+            )
+        })?;
     }
     let stdout = io::stdout();
     let mut out = stdout.lock();
@@ -289,27 +257,32 @@ fn run_solver(options: Options) -> Result<(), String> {
     Ok(())
 }
 
-fn spawn_reader(stop: Arc<ReaderStop>) -> Receiver<Input> {
+fn spawn_reader(stop: StopHandle) -> Result<Receiver<Input>, Error> {
     let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let stdin = io::stdin();
-        for line in BufReader::new(stdin.lock()).lines() {
-            stop.set(true);
-            let input = match line {
-                Ok(line) => Input::Line(line),
-                Err(_) => Input::Eof,
-            };
-            if tx.send(input).is_err() {
-                break;
+    thread::Builder::new()
+        .name("solver-stdin".to_string())
+        .spawn(move || {
+            let stdin = io::stdin();
+            for line in BufReader::new(stdin.lock()).lines() {
+                stop.set(true);
+                let input = match line {
+                    Ok(line) => Input::Line(line),
+                    Err(_) => Input::Eof,
+                };
+                if tx.send(input).is_err() {
+                    break;
+                }
             }
-        }
-        stop.set(true);
-        let _ = tx.send(Input::Eof);
-    });
-    rx
+            stop.set(true);
+            let _ = tx.send(Input::Eof);
+        })
+        .map_err(|err| {
+            Error::internal("solver", format!("Cannot start the stdin thread: {err}"))
+        })?;
+    Ok(rx)
 }
 
-fn drain(rx: &Receiver<Input>, jobs: &mut [Job; POOLS], paused: &mut bool) -> Result<bool, String> {
+fn drain(rx: &Receiver<Input>, jobs: &mut [Job; POOLS], paused: &mut bool) -> Result<bool, Error> {
     loop {
         match rx.try_recv() {
             Ok(input) => {
@@ -328,7 +301,7 @@ fn wait_line(
     timeout: Duration,
     jobs: &mut [Job; POOLS],
     paused: &mut bool,
-) -> Result<bool, String> {
+) -> Result<bool, Error> {
     match rx.recv_timeout(timeout) {
         Ok(input) => apply_input(input, jobs, paused),
         Err(mpsc::RecvTimeoutError::Timeout) => Ok(false),
@@ -336,7 +309,7 @@ fn wait_line(
     }
 }
 
-fn apply_input(input: Input, jobs: &mut [Job; POOLS], paused: &mut bool) -> Result<bool, String> {
+fn apply_input(input: Input, jobs: &mut [Job; POOLS], paused: &mut bool) -> Result<bool, Error> {
     let line = match input {
         Input::Eof => return Ok(true),
         Input::Line(line) => line,

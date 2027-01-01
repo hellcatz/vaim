@@ -3,9 +3,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-include!("src/cxx_includes.rs");
+include!("build/cxx_includes.rs");
 
 fn main() {
+    // A compiler value with a newline becomes a second cargo instruction, and
+    // the cc crate splits the value on whitespace into extra arguments.
+    sanitize_compiler_env();
+    println!("cargo:rerun-if-changed=build/cxx_includes.rs");
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let native = manifest.join("native");
     let crypto = native.join("crypto");
@@ -19,7 +23,7 @@ fn main() {
     // ENABLE_VERUS_ISA is the spec switch for the AES path. Both C++ archives
     // include the same header, so both must see the same define.
     // The lanes header always exists. The OpenCL source header exists only
-    // when the opencl feature compiles native/opencl_hash.cpp.
+    // when the opencl feature compiles the OpenCL host units.
     let opencl = std::env::var_os("CARGO_FEATURE_OPENCL").is_some();
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     // The Rust list buffer is this header's product. A CPU build checks
@@ -30,6 +34,7 @@ fn main() {
             &out_dir,
             &[
                 native.join("verus_opencl.cl"),
+                native.join("opencl_cases.cl"),
                 native.join("opencl_single.cl"),
                 native.join("opencl_lanes.cl"),
                 native.join("opencl_sparse.cl"),
@@ -74,7 +79,9 @@ fn main() {
         }
     }
     if opencl {
-        own.file("native/opencl_hash.cpp");
+        own.file("native/opencl_loader.cpp");
+        own.file("native/opencl_build.cpp");
+        own.file("native/opencl_runtime.cpp");
         own.file("native/build_watch.cpp");
     }
     if aes {
@@ -152,6 +159,7 @@ fn main() {
     println!("cargo:rerun-if-changed=native/cpu_lanes.h");
     println!("cargo:rerun-if-changed=native/cpu_single.cpp");
     println!("cargo:rerun-if-changed=native/cpu_single.h");
+    println!("cargo:rerun-if-changed=native/cpu_single_helpers.h");
     println!("cargo:rerun-if-changed=native/cpu_single_a53.cpp");
     println!("cargo:rerun-if-changed=native/cpu_single_a53.h");
     println!("cargo:rerun-if-changed=native/cpu_single_a72.cpp");
@@ -161,7 +169,10 @@ fn main() {
     println!("cargo:rerun-if-changed=native/cpu_level.c");
     println!("cargo:rerun-if-changed=native/haraka_fast.c");
     if opencl {
-        println!("cargo:rerun-if-changed=native/opencl_hash.cpp");
+        println!("cargo:rerun-if-changed=native/opencl_loader.cpp");
+        println!("cargo:rerun-if-changed=native/opencl_build.cpp");
+        println!("cargo:rerun-if-changed=native/opencl_runtime.cpp");
+        println!("cargo:rerun-if-changed=native/opencl_internal.h");
         println!("cargo:rerun-if-changed=native/opencl_hash.h");
         println!("cargo:rerun-if-changed=native/build_watch.cpp");
         println!("cargo:rerun-if-changed=native/build_watch.h");
@@ -493,6 +504,9 @@ fn chosen_compilers() -> &'static Mutex<ChosenCompilers> {
 }
 
 fn remember_compiler(cxx: bool, compiler: &str) {
+    if !compiler_is_one_token(compiler) {
+        return;
+    }
     let mut chosen = chosen_compilers()
         .lock()
         .unwrap_or_else(|err| err.into_inner());
@@ -637,15 +651,65 @@ fn config_linker(target: &str) -> Option<String> {
     None
 }
 
+/// One path, with no whitespace and no control characters.
+fn single_compiler_token(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let token = trimmed.split_whitespace().next()?;
+    if token.chars().any(|ch| ch.is_control()) {
+        return None;
+    }
+    Some(token.to_string())
+}
+
+fn compiler_is_one_token(value: &str) -> bool {
+    single_compiler_token(value).as_deref() == Some(value)
+}
+
+fn sanitize_compiler_env() {
+    for cxx in [false, true] {
+        for name in compiler_env_names(cxx) {
+            println!("cargo:rerun-if-env-changed={name}");
+            let Ok(value) = std::env::var(&name) else {
+                continue;
+            };
+            let replacement = match single_compiler_token(&value) {
+                Some(token) if token == value => continue,
+                Some(token) => Some(token),
+                None => None,
+            };
+            // SAFETY: the build script is one thread. This runs before any
+            // cc::Build reads CC or CXX. The value stored is one path token,
+            // or the variable is removed.
+            unsafe {
+                match replacement {
+                    Some(token) => std::env::set_var(&name, token),
+                    None => std::env::remove_var(&name),
+                }
+            }
+        }
+    }
+}
+
 fn print_toolchain() {
     let chosen = chosen_compilers()
         .lock()
         .unwrap_or_else(|err| err.into_inner());
-    let Some(compile) = (match (&chosen.cc, &chosen.cxx) {
-        (Some(cc), Some(cxx)) if cc == cxx => Some(cc.clone()),
+    let cc = chosen
+        .cc
+        .as_deref()
+        .filter(|value| compiler_is_one_token(value));
+    let cxx = chosen
+        .cxx
+        .as_deref()
+        .filter(|value| compiler_is_one_token(value));
+    let Some(compile) = (match (cc, cxx) {
+        (Some(cc), Some(cxx)) if cc == cxx => Some(cc.to_string()),
         (Some(cc), Some(cxx)) => Some(format!("c {cc}, c++ {cxx}")),
-        (Some(cc), None) => Some(cc.clone()),
-        (None, Some(cxx)) => Some(cxx.clone()),
+        (Some(cc), None) => Some(cc.to_string()),
+        (None, Some(cxx)) => Some(cxx.to_string()),
         (None, None) => None,
     }) else {
         return;

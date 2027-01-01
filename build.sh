@@ -57,9 +57,13 @@
 # Each release binary is stripped before it is copied or packed. The host
 # tool is strip. A cross aarch64 build uses aarch64-linux-gnu-strip, or
 # strip when the host is already aarch64. Windows uses
-# x86_64-w64-mingw32-strip. Rust is passed --remap-path-prefix for the
-# repo root and the cargo home. C and C++ are passed -ffile-prefix-map
-# for the same two directories. The replacements are /src and /cargo.
+# x86_64-w64-mingw32-strip. That strip also drops .comment and
+# .note.gnu.build-id. .comment holds the compiler and linker ids, including
+# the LLVM checkout path. The build id is a fingerprint of this link. Neither
+# is needed to run. Dynamic symbols stay, so the glibc check can still read
+# them. Rust is passed --remap-path-prefix for the repo root and the cargo
+# home. C and C++ are passed -ffile-prefix-map for the same two directories.
+# The replacements are /src and /cargo.
 
 # Binary package names may differ. The two GCC runtime DLLs still match when
 # their binary version, source package, and source version are the same.
@@ -1446,7 +1450,9 @@ cargo_release() {
 }
 
 # Default strip (not --strip-unneeded). Dynamic symbols stay, so the glibc
-# check can still read them. Missing tool or binary fails the build.
+# check can still read them. -R drops .comment and .note.gnu.build-id, which
+# the default strip keeps. A named section that is already absent is not an
+# error. Missing tool or binary fails the build.
 strip_release_binary() {
     local bin=$1
     local tool=$2
@@ -1458,7 +1464,7 @@ strip_release_binary() {
         echo "strip tool is missing: $tool" >&2
         return 1
     fi
-    "$tool" -- "$bin"
+    "$tool" -R .comment -R .note.gnu.build-id -- "$bin"
 }
 
 # zig cc/c++ for this Linux triple. libc++ stays static, so the link does
@@ -1717,7 +1723,7 @@ pack() {
     rm -f "$archive"
     case $archive in
         *.tar.gz)
-            tar -C "$stage" -czf "$archive" "$name"
+            tar -C "$stage" --owner=0 --group=0 --numeric-owner -czf "$archive" "$name"
             ;;
         *.zip)
             (cd "$stage" && zip -qr "$archive" "$name")

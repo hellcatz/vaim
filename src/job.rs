@@ -4,6 +4,8 @@
 //!
 //! A job line is `paused pool_id target job_id header extranonce solution`.
 
+use crate::error::{Error, ErrorKind};
+
 pub const HEADER_LEN: usize = 140;
 pub const SOLUTION_LEN: usize = 1344;
 pub const BLOCK_SIZE: usize = 1487;
@@ -83,7 +85,7 @@ impl Default for Job {
     }
 }
 
-pub fn parse_job_line(line: &str, jobs: &mut [Job; MAX_POOLS]) -> Result<bool, String> {
+pub fn parse_job_line(line: &str, jobs: &mut [Job; MAX_POOLS]) -> Result<bool, Error> {
     let line = line.trim_end_matches('\r');
     let bytes = line.as_bytes();
     let mut cur = Cursor { s: bytes, i: 0 };
@@ -98,7 +100,9 @@ pub fn parse_job_line(line: &str, jobs: &mut [Job; MAX_POOLS]) -> Result<bool, S
         pool_char
     };
     if pool_index as usize >= MAX_POOLS {
-        return Err(format!("Pool id {pool_index} is outside 0..{MAX_POOLS}"));
+        return Err(bad_job(format!(
+            "Pool id {pool_index} is outside 0..{MAX_POOLS}"
+        )));
     }
 
     let job = &mut jobs[pool_index as usize];
@@ -116,7 +120,7 @@ pub fn parse_job_line(line: &str, jobs: &mut [Job; MAX_POOLS]) -> Result<bool, S
         target_n += 1;
     }
     if target_n != 32 {
-        return Err("Share target must be 32 bytes".into());
+        return Err(bad_job("Share target must be 32 bytes"));
     }
     cur.expect_space()?;
 
@@ -125,7 +129,9 @@ pub fn parse_job_line(line: &str, jobs: &mut [Job; MAX_POOLS]) -> Result<bool, S
         cur.i += 1;
     }
     if cur.peek() != Some(b' ') {
-        return Err("Job id is missing a terminator or is longer than 31 bytes".into());
+        return Err(bad_job(
+            "Job id is missing a terminator or is longer than 31 bytes",
+        ));
     }
     job.job_id = String::from_utf8_lossy(&cur.s[id_start..cur.i]).into_owned();
     cur.i += 1;
@@ -149,22 +155,21 @@ pub fn parse_job_line(line: &str, jobs: &mut [Job; MAX_POOLS]) -> Result<bool, S
         header_n += 1;
     }
     if job.fixed_nonce_bytes == 0 || job.fixed_nonce_bytes > MAX_EXTRANONCE_BYTES {
-        return Err(format!(
+        return Err(bad_job(format!(
             "Fixed nonce is {} bytes; the solver accepts 1 to {} ({} - {})",
             job.fixed_nonce_bytes, MAX_EXTRANONCE_BYTES, TAIL_LEN, COUNTER_BYTES
-        ));
+        )));
     }
     cur.expect_space()?;
 
+    // The solution is the rest of the line. A space or a non-hex byte used to
+    // be left unread, and splice_solution then panicked on that tail.
+    let field = std::str::from_utf8(&cur.s[cur.i..])
+        .map_err(|_| bad_job("Solution must be even-length hex"))?;
+    let raw = decode_solution_field(field)?;
     job.solution = [0; SOLUTION_LEN];
-    let mut solution_n = 0;
-    while cur.peek().is_some() && cur.peek() != Some(b' ') {
-        if solution_n >= SOLUTION_LEN {
-            return Err(format!("Solution is longer than {SOLUTION_LEN} bytes"));
-        }
-        job.solution[solution_n] = cur.hex_byte()?;
-        solution_n += 1;
-    }
+    job.solution[..raw.len()].copy_from_slice(&raw);
+    let solution_n = raw.len();
     job.solution_len = solution_n;
     job.grind = 0;
     job.lock = [0; 7];
@@ -177,12 +182,9 @@ pub fn parse_job_line(line: &str, jobs: &mut [Job; MAX_POOLS]) -> Result<bool, S
     ]);
     let sol_ver = job.solution_version;
     if sol_ver < MIN_SOLUTION_VERSION {
-        return Err(crate::log::fail(
-            "job",
-            format!(
-                "Pool is not compatible solution_version={sol_ver} minimum={MIN_SOLUTION_VERSION}"
-            ),
-        ));
+        return Err(Error::protocol(format!(
+            "Pool is not compatible solution_version={sol_ver} minimum={MIN_SOLUTION_VERSION}"
+        )));
     }
     job.merged = false;
     job.pre_cleared = false;
@@ -207,10 +209,12 @@ pub fn parse_job_line(line: &str, jobs: &mut [Job; MAX_POOLS]) -> Result<bool, S
 pub const MIN_SOLUTION_VERSION: u32 = 9;
 
 /// True when `err` says the pool solution version is below the minimum.
-pub fn is_incompatible_pool(err: &str) -> bool {
-    crate::log::split_error(err)
-        .1
-        .starts_with("Pool is not compatible")
+pub fn is_incompatible_pool(err: &Error) -> bool {
+    err.message().starts_with("Pool is not compatible")
+}
+
+fn bad_job(message: impl Into<String>) -> Error {
+    Error::bare(ErrorKind::Protocol, message)
 }
 
 /// Offset of the 4-byte counter inside the 15-byte tail.
@@ -407,22 +411,67 @@ pub fn share_fields(job: &Job, nonce: u32, pool_solution_hex: &str) -> ShareFiel
     }
 }
 
+/// The solution field must be hex and nothing else. The returned text is the
+/// lowercase encoding of those bytes. An empty field, an odd length, or any
+/// byte that is not a hex digit is rejected, including a space or a non-ASCII tail.
+pub fn parsed_solution_hex(field: &str) -> Result<String, Error> {
+    Ok(hex_encode(&decode_solution_field(field)?))
+}
+
+fn decode_solution_field(field: &str) -> Result<Vec<u8>, Error> {
+    if field.is_empty() || field.len() % 2 != 0 || !field.is_ascii() {
+        return Err(bad_job("Solution must be even-length hex"));
+    }
+    let raw = field.as_bytes();
+    let mut out = Vec::with_capacity(raw.len() / 2);
+    let mut index = 0;
+    while index < raw.len() {
+        let hi = nibble(raw[index], index)?;
+        let lo = nibble(raw[index + 1], index + 1)?;
+        out.push((hi << 4) | lo);
+        index += 2;
+    }
+    if out.len() > SOLUTION_LEN {
+        return Err(bad_job(format!(
+            "Solution is longer than {SOLUTION_LEN} bytes"
+        )));
+    }
+    Ok(out)
+}
+
+/// Index `at` moved onto a char boundary. `forward` walks toward the end.
+fn boundary_at(text: &str, at: usize, forward: bool) -> usize {
+    let mut index = at.min(text.len());
+    if forward {
+        while index < text.len() && !text.is_char_boundary(index) {
+            index += 1;
+        }
+    } else {
+        while index > 0 && !text.is_char_boundary(index) {
+            index -= 1;
+        }
+    }
+    index
+}
+
 /// Put the pool's original solution prefix back in front of the worker's nonce tail.
 ///
 /// Merged-mining jobs hash with the middle of the solution cleared. The submit
 /// has to carry the pool's MMR roots, which are the first 72 bytes of the
 /// solution the pool sent (144 hex characters after the 3-byte marker).
+/// A non-ASCII byte is not sliced in the middle of a character.
 pub fn splice_solution(worker_hex: &str, pool_hex: &str) -> String {
     if pool_hex.len() <= 143 {
         return worker_hex.to_string();
     }
-    let marker_end = 6.min(worker_hex.len());
-    let pool_end = 144.min(pool_hex.len());
+    let marker_end = boundary_at(worker_hex, 6.min(worker_hex.len()), false);
+    let pool_end = boundary_at(pool_hex, 144.min(pool_hex.len()), false);
     let mut full = String::with_capacity(worker_hex.len().max(marker_end + pool_end));
     full.push_str(&worker_hex[..marker_end]);
     full.push_str(&pool_hex[..pool_end]);
     if worker_hex.len() > 150 {
-        full.push_str(&worker_hex[150..]);
+        let tail = boundary_at(worker_hex, 150, true);
+        full.push_str(&worker_hex[tail..]);
     }
     full
 }
@@ -465,18 +514,18 @@ impl Cursor<'_> {
         }
     }
 
-    fn expect_space(&mut self) -> Result<(), String> {
+    fn expect_space(&mut self) -> Result<(), Error> {
         if self.peek() == Some(b' ') {
             self.i += 1;
             Ok(())
         } else {
-            Err(format!("Expected a space at offset={}", self.i))
+            Err(bad_job(format!("Expected a space at offset={}", self.i)))
         }
     }
 
-    fn hex_byte(&mut self) -> Result<u8, String> {
+    fn hex_byte(&mut self) -> Result<u8, Error> {
         if self.i + 1 >= self.s.len() {
-            return Err(format!("Truncated hex at offset={}", self.i));
+            return Err(bad_job(format!("Truncated hex at offset={}", self.i)));
         }
         let hi = nibble(self.s[self.i], self.i)?;
         let lo = nibble(self.s[self.i + 1], self.i + 1)?;
@@ -485,11 +534,13 @@ impl Cursor<'_> {
     }
 }
 
-fn nibble(byte: u8, offset: usize) -> Result<u8, String> {
+fn nibble(byte: u8, offset: usize) -> Result<u8, Error> {
     match byte {
         b'0'..=b'9' => Ok(byte - b'0'),
         b'a'..=b'f' => Ok(byte - b'a' + 10),
         b'A'..=b'F' => Ok(byte - b'A' + 10),
-        _ => Err(format!("Invalid hex at offset={offset} byte={byte}")),
+        _ => Err(bad_job(format!(
+            "Invalid hex at offset={offset} byte={byte}"
+        ))),
     }
 }

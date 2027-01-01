@@ -33,17 +33,26 @@
 #include <cpuid.h>
 #endif
 
+extern "C" void haraka512_keyed_hi64(unsigned char* out, const unsigned char* in, const u128* rc);
+
 namespace {
 
 #define VAIM_INLINE __attribute__((always_inline)) inline
 
 enum {
     kRounds = 32,
-    kClasses = 10,
     kIdle = 0xff,
     kKeyBytes = VAIM_KEY_BYTES,
     kAccLane = 513
 };
+
+// aarch64 0x14 and 0x18 few/many trips are one counted loop, so those lanes
+// share a class. x86 still splits them.
+#if defined(__aarch64__)
+constexpr int kClasses = 8;
+#else
+constexpr int kClasses = 10;
+#endif
 
 // The copy is kKeyBytes. One extra cache line keeps lanes 32 apart off the
 // same 4K offset. Those padding bytes are not part of the key.
@@ -53,6 +62,7 @@ static_assert(VAIM_LANES_MAX == 64, "class masks are one 64-bit word");
 static_assert(kKeyBytes % 64 == 0, "the key copy is a whole number of cache lines");
 static_assert(kKeyStride == 8896, "lane keys are 8896 bytes apart");
 static_assert(kKeyStride % 64 == 0, "each lane key stays 64-byte aligned");
+static_assert((511u << 4) <= 65535u, "a key lane offset fits in the journal");
 
 struct Operands {
     __m128i buf;
@@ -85,12 +95,18 @@ VAIM_INLINE __m128i lanemulhrs(__m128i a, __m128i b) {
 }
 #endif
 
+#if defined(__aarch64__)
+VAIM_INLINE unsigned char mineclass(uint64_t selector) {
+    return static_cast<unsigned char>((selector >> 2) & 7u);
+}
+#else
 VAIM_INLINE unsigned char mineclass(uint64_t selector) {
     static const unsigned char classes[64] = {
         0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
         4, 4, 4, 4, 4, 4, 4, 4, 5, 8, 5, 8, 5, 8, 5, 8, 6, 9, 6, 9, 6, 9, 6, 9, 7, 7, 7, 7, 7, 7, 7, 7};
     return classes[((selector << 1) | (selector >> 63)) & 0x39];
 }
+#endif
 
 #if defined(__aarch64__)
 VAIM_INLINE void laneclasses64(const unsigned char* nextClass, uint64_t* pending) {
@@ -98,8 +114,8 @@ VAIM_INLINE void laneclasses64(const unsigned char* nextClass, uint64_t* pending
     const uint8x16_t bits = vld1q_u8(laneBits);
     const uint8x16_t classes[4] = {
         vld1q_u8(nextClass), vld1q_u8(nextClass + 16), vld1q_u8(nextClass + 32), vld1q_u8(nextClass + 48)};
-    uint64_t plane[4];
-    for (int i = 0; i < 4; i++) {
+    uint64_t plane[3];
+    for (int i = 0; i < 3; i++) {
         const uint8x16_t wanted = vdupq_n_u8(static_cast<uint8_t>(1 << i));
         const uint8x16_t low = vpaddq_u8(
             vandq_u8(vtstq_u8(classes[0], wanted), bits), vandq_u8(vtstq_u8(classes[1], wanted), bits));
@@ -108,10 +124,18 @@ VAIM_INLINE void laneclasses64(const unsigned char* nextClass, uint64_t* pending
         const uint8x16_t nibbles = vpaddq_u8(low, high);
         plane[i] = vgetq_lane_u64(vreinterpretq_u64_u8(vpaddq_u8(nibbles, nibbles)), 0);
     }
-    const uint64_t low2[4] = {~(plane[0] | plane[1]), plane[0] & ~plane[1], ~plane[0] & plane[1], plane[0] & plane[1]};
-    const uint64_t high2[3] = {~(plane[2] | plane[3]), plane[2] & ~plane[3], ~plane[2] & plane[3]};
+    // 0xff marks a lane past the group. Its low 3 bits would match class 7.
+    const uint8x16_t idleWanted = vdupq_n_u8(0xf8);
+    const uint8x16_t idleLow = vpaddq_u8(
+        vandq_u8(vtstq_u8(classes[0], idleWanted), bits), vandq_u8(vtstq_u8(classes[1], idleWanted), bits));
+    const uint8x16_t idleHigh = vpaddq_u8(
+        vandq_u8(vtstq_u8(classes[2], idleWanted), bits), vandq_u8(vtstq_u8(classes[3], idleWanted), bits));
+    const uint8x16_t idleNibbles = vpaddq_u8(idleLow, idleHigh);
+    const uint64_t idle = vgetq_lane_u64(vreinterpretq_u64_u8(vpaddq_u8(idleNibbles, idleNibbles)), 0);
     for (int i = 0; i < kClasses; i++) {
-        pending[i] = low2[i & 3] & high2[i >> 2];
+        const uint64_t match = (i & 1 ? plane[0] : ~plane[0]) & (i & 2 ? plane[1] : ~plane[1]) &
+                               (i & 4 ? plane[2] : ~plane[2]);
+        pending[i] = match & ~idle;
     }
 }
 
@@ -159,7 +183,8 @@ struct VaimLanes {
     Operands operands[VAIM_LANES_MAX][4];
     __m128i acc[VAIM_LANES_MAX];
     alignas(16) unsigned char buf[VAIM_LANES_MAX][64];
-    uint32_t touched[VAIM_LANES_MAX][2 * kRounds];
+    // Two byte offsets per round. Each offset is at most 8176.
+    alignas(16) uint16_t touched[VAIM_LANES_MAX][2 * kRounds];
     unsigned char* laneKey[VAIM_LANES_MAX];
     unsigned char* keys;
 };
@@ -172,7 +197,8 @@ VAIM_INLINE Step beginlanestep(VaimLanes* lanes, __m128i* laneKey, uint32_t lane
     std::memcpy(&step.selector, lanes->acc + lane, sizeof(step.selector));
     const uint64_t randOffset = (step.selector >> 1) & (511u << 4);
     const uint64_t randexOffset = (step.selector >> 28) & (511u << 4);
-    const uint64_t offsets = randOffset | (randexOffset << 32);
+    const uint32_t offsets =
+        static_cast<uint32_t>(randOffset) | (static_cast<uint32_t>(randexOffset) << 16);
     std::memcpy(&lanes->touched[lane][2 * round], &offsets, sizeof(offsets));
     step.prand = reinterpret_cast<__m128i*>(reinterpret_cast<unsigned char*>(laneKey) + randOffset);
     step.prandex = reinterpret_cast<__m128i*>(reinterpret_cast<unsigned char*>(laneKey) + randexOffset);
@@ -366,6 +392,39 @@ VAIM_INLINE void aesclmulround(Step& step, const __m128i*& roundKey, uint64_t& a
     aesRoundOffset += ((clmul ^ 1) & active) << 2;
 }
 
+#if defined(__aarch64__)
+// Both class widths share one counted trip, high round down to zero. The
+// pragma keeps -funroll-loops from expanding that 1..8 trip into the A53
+// and A72 instruction caches.
+__attribute__((noinline)) void minecase14_counted(Step& step) {
+    const uint64_t rounds = step.selector >> 61;
+    const __m128i* roundKey = step.prand;
+    uint64_t aesRoundOffset = 0;
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#else
+#pragma GCC unroll 0
+#endif
+    for (uint64_t round = rounds;;) {
+        aesclmulround(step, roundKey, aesRoundOffset, round, 1);
+        if (round == 0) {
+            break;
+        }
+        --round;
+    }
+
+    const __m128i newRandex = _mm_xor_si128(step.rand, lanemulhrs(step.acc, step.rand));
+    _mm_store_si128(step.prandex, newRandex);
+    _mm_store_si128(step.prand, step.randex);
+
+    step.rand = step.randex;
+    step.randex = newRandex;
+}
+
+VAIM_INLINE void minecase14few(Step& step) {
+    minecase14_counted(step);
+}
+#else
 VAIM_INLINE void minecase14(Step& step, bool manyRounds) {
     const uint64_t rounds = step.selector >> 61;
     const __m128i* roundKey = step.prand;
@@ -401,6 +460,7 @@ VAIM_INLINE void minecase14few(Step& step) {
 VAIM_INLINE void minecase14many(Step& step) {
     minecase14(step, true);
 }
+#endif
 
 VAIM_INLINE void moduloclmulround(Step& step, const __m128i*& roundKey, __m128i& onekey, uint64_t divisorSize,
                                   uint64_t reciprocal, uint64_t round, uint64_t active) {
@@ -427,6 +487,42 @@ VAIM_INLINE void moduloclmulround(Step& step, const __m128i*& roundKey, __m128i&
     step.acc = _mm_xor_si128(step.acc, picked);
 }
 
+#if defined(__aarch64__)
+__attribute__((noinline)) void minecase18_counted(Step& step) {
+    __builtin_prefetch(step.prand, 0, 3);
+    __builtin_prefetch(reinterpret_cast<const char*>(step.prand) + 64, 0, 3);
+    const uint64_t rounds = step.selector >> 61;
+    const int64_t divisor = static_cast<int32_t>(static_cast<uint32_t>(step.selector));
+    const uint64_t divisorSign = static_cast<uint64_t>(divisor >> 63);
+    const uint64_t divisorSize = (static_cast<uint64_t>(divisor) ^ divisorSign) - divisorSign;
+    const uint64_t reciprocal = ~static_cast<uint64_t>(0) / divisorSize;
+    const __m128i* roundKey = step.prand;
+    __m128i onekey = _mm_setzero_si128();
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#else
+#pragma GCC unroll 0
+#endif
+    for (uint64_t round = rounds;;) {
+        moduloclmulround(step, roundKey, onekey, divisorSize, reciprocal, round, 1);
+        if (round == 0) {
+            break;
+        }
+        --round;
+    }
+
+    const __m128i newRand = _mm_xor_si128(step.randex, step.acc);
+    _mm_store_si128(step.prandex, onekey);
+    _mm_store_si128(step.prand, newRand);
+
+    step.rand = newRand;
+    step.randex = onekey;
+}
+
+VAIM_INLINE void minecase18few(Step& step) {
+    minecase18_counted(step);
+}
+#else
 VAIM_INLINE void minecase18(Step& step, bool manyRounds) {
     const uint64_t rounds = step.selector >> 61;
     const int64_t divisor = static_cast<int32_t>(static_cast<uint32_t>(step.selector));
@@ -466,6 +562,7 @@ VAIM_INLINE void minecase18few(Step& step) {
 VAIM_INLINE void minecase18many(Step& step) {
     minecase18(step, true);
 }
+#endif
 
 VAIM_INLINE void minecase1c(Step& step) {
     const __m128i add1 = _mm_xor_si128(step.buf, step.randex);
@@ -495,8 +592,8 @@ VAIM_INLINE void minelaneclass(VaimLanes* lanes, uint64_t pending, uint32_t roun
 }
 
 VAIM_INLINE uint64_t reduce_acc(__m128i acc) {
-    const __m128i length = _mm_set_epi64x(1024, 64);
-    acc = _mm_xor_si128(acc, _mm_clmulepi64_si128(length, length, 0x10));
+    // lazyLengthHash(1024, 64) is the constant 0x10000.
+    acc = _mm_xor_si128(acc, _mm_cvtsi64_si128(0x10000));
     const __m128i poly = _mm_cvtsi64_si128((1u << 4) + (1u << 3) + (1u << 1) + 1u);
     const __m128i q2 = _mm_clmulepi64_si128(acc, poly, 0x01);
     const __m128i tab = _mm_setr_epi8(
@@ -614,8 +711,8 @@ VAIM_INLINE __m128i set_last_byte(__m128i value, unsigned char byte) {
 }
 
 template <bool Prefetch>
-VAIM_INLINE void restorelanekey(unsigned char* laneKey, const unsigned char* pristine, const uint32_t* touched,
-                                unsigned char* nextLaneKey, const uint32_t* nextTouched) {
+VAIM_INLINE void restorelanekey(unsigned char* laneKey, const unsigned char* pristine, const uint16_t* touched,
+                                unsigned char* nextLaneKey, const uint16_t* nextTouched) {
     for (int i = 0; i < 2 * kRounds; i += 2) {
 #if defined(__x86_64__)
         if (Prefetch && nextLaneKey != nullptr) {
@@ -686,19 +783,27 @@ void run_group(VaimLanes* lanes, const VaimLanesIn* in) {
         minelaneclass<minecase08>(lanes, pending[2], round, true);
         minelaneclass<minecase0c>(lanes, pending[3], round, true);
         minelaneclass<minecase10>(lanes, pending[4], round, true);
+#if defined(__aarch64__)
+        minelaneclass<minecase14few>(lanes, pending[5], round, true);
+        minelaneclass<minecase18few>(lanes, pending[6], round, true);
+        minelaneclass<minecase1c>(lanes, pending[7], round, true);
+#else
         minelaneclass<minecase14few>(lanes, pending[5], round, true);
         minelaneclass<minecase18few>(lanes, pending[6], round, true);
         minelaneclass<minecase1c>(lanes, pending[7], round, true);
         minelaneclass<minecase14many>(lanes, pending[8], round, true);
         minelaneclass<minecase18many>(lanes, pending[9], round, true);
+#endif
     }
 
     const unsigned char* pristineBytes = reinterpret_cast<const unsigned char*>(pristine);
     uint64_t ahead = reduce_acc(_mm_load_si128(lanes->acc));
+    // hi64 writes bytes 24..31. One clear covers the group.
+    std::memset(in->out, 0, static_cast<size_t>(count) * 32u);
     for (int lane = 0; lane < count; lane++) {
         const uint64_t intermediate = ahead;
         unsigned char* nextLaneKey = nullptr;
-        const uint32_t* nextTouched = nullptr;
+        const uint16_t* nextTouched = nullptr;
         if (lane + 1 < count) {
             ahead = reduce_acc(_mm_load_si128(lanes->acc + lane + 1));
             nextLaneKey = lanes->laneKey[lane + 1];
@@ -715,8 +820,7 @@ void run_group(VaimLanes* lanes, const VaimLanesIn* in) {
             _mm_shuffle_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(&intermediate)), shuf2);
         _mm_store_si128(reinterpret_cast<__m128i*>(buf + 48), fill2);
         buf[47] = static_cast<unsigned char>(intermediate);
-        std::memset(in->out[lane], 0, 32);
-        (*CVerusHashV2::haraka512KeyedFunction)(
+        haraka512_keyed_hi64(
             in->out[lane], buf, reinterpret_cast<const u128*>(laneKey) + (intermediate & 511u));
         restorelanekey<Prefetch>(laneKey, pristineBytes, lanes->touched[lane], nextLaneKey, nextTouched);
     }

@@ -13,8 +13,7 @@ fn main() {
         vaim_cpu_check();
     }
     if let Err(err) = vaim::run() {
-        let (component, message) = vaim::split_error(&err);
-        vaim::error(component, message);
+        vaim::error(err.component(), err.message());
         std::process::exit(1);
     }
 }

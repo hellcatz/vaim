@@ -1,3 +1,14 @@
+vaim licensing
+
+The licenses below apply to different files. Each vaim source file states its
+license in an SPDX header:
+
+- MIT: licensed under the MIT License below.
+- Apache-2.0: derived from VerusCoin's VerusHash code and licensed under the
+  Apache License 2.0, whose full text is in THIRD_PARTY_NOTICES.
+- Vendored code and dependencies keep their own licenses, listed in
+  THIRD_PARTY_NOTICES.
+
 MIT License
 
 Copyright (c) 2026 hellcatz

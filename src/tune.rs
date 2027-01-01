@@ -11,7 +11,7 @@
 //! miner keeps the measured picks.
 
 use std::collections::HashSet;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
@@ -118,9 +118,10 @@ fn tune_path() -> Option<PathBuf> {
 fn write_atomic(dir: &Path, path: &Path, body: &str) -> Result<(), std::io::Error> {
     let tmp = dir.join(format!("vaim-tune.{}.tmp", std::process::id()));
     let result = (|| {
-        let mut file = File::create(&tmp)?;
+        let mut file = create_tune_temp(&tmp)?;
         file.write_all(body.as_bytes())?;
         file.sync_all()?;
+        drop(file);
         fs::rename(&tmp, path)?;
         Ok(())
     })();
@@ -128,6 +129,51 @@ fn write_atomic(dir: &Path, path: &Path, body: &str) -> Result<(), std::io::Erro
         let _ = fs::remove_file(&tmp);
     }
     result
+}
+
+/// Create the temp file only. A name that already exists is removed once and
+/// the create is retried. Removing a symlink does not follow it.
+fn create_tune_temp(path: &Path) -> Result<File, std::io::Error> {
+    match open_exclusive(path) {
+        Err(err) if temp_name_taken(&err) => {
+            let _ = fs::remove_file(path);
+            open_exclusive(path)
+        }
+        other => other,
+    }
+}
+
+fn temp_name_taken(err: &std::io::Error) -> bool {
+    if err.kind() == ErrorKind::AlreadyExists {
+        return true;
+    }
+    // O_NOFOLLOW reports a symlink as ELOOP. remove_file drops that link.
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(libc::ELOOP)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+fn open_exclusive(path: &Path) -> Result<File, std::io::Error> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
 }
 
 fn render(workers: usize, clusters: &[CoreCluster], records: &[Record]) -> String {

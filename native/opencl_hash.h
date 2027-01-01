@@ -20,20 +20,29 @@ extern "C" {
 // 1 allows a probe. VAIM_OPENCL=0 still stays off.
 void vaim_gpu_set_enabled(int on);
 
-// Empty or null keeps automatic selection. A name keeps platforms that contain
-// it, ignoring case. The next list or open uses this choice.
-void vaim_gpu_set_platform(const char* name);
-
-// Empty or null keeps VAIM_OPENCL_MODE.
-// An empty VAIM_OPENCL_MODE measures each GPU on the next open.
-// single, lanes, or sparse select that kernel for every GPU.
-// A kernel that cannot launch uses single when single matches the CPU.
-void vaim_gpu_set_mode(const char* name);
-
-// Mode for one listed device on the next open. -1 measures that device.
-// 0, 1, and 2 are single, lanes, and sparse.
-// An explicit mode or VAIM_OPENCL_MODE applies to every GPU and ignores this.
-void vaim_gpu_set_device_mode(uint32_t index, int mode);
+// Passed to vaim_gpu_open. A null opts pointer, or a null or zero field, keeps
+// that field's default.
+// platform: null or empty keeps automatic selection. A name keeps platforms that
+// contain it, ignoring case. Changing it from the last list or open drops the
+// cached device list.
+// mode: null or empty keeps VAIM_OPENCL_MODE. An empty VAIM_OPENCL_MODE measures
+// each GPU. single, lanes, or sparse select that kernel for every GPU. An unknown
+// name warns and uses lanes. A kernel that cannot launch uses single when single
+// matches the CPU.
+// bench: negative keeps VAIM_OPENCL_BENCH. 0 is off. 1 is on.
+// batch: 0 keeps VAIM_OPENCL_BATCH. An unsupported value warns and uses that default.
+// device_modes[i] is the mode for listed device i. -1 measures that device.
+// A null array or a count of 0 measures every device. An explicit mode or
+// VAIM_OPENCL_MODE still overrides these. Out-of-range indexes are ignored.
+// The array is read only during the open and is not kept after it returns.
+typedef struct VaimGpuOpenOpts {
+    const char* platform;
+    const char* mode;
+    int bench;
+    uint32_t batch;
+    const int32_t* device_modes;
+    uint32_t device_mode_count;
+} VaimGpuOpenOpts;
 
 // The auto-tune choice for an opened slot. Returns 1 when auto-tune chose it.
 // `mode_out` is 0, 1, or 2. `rates` is single, lanes, sparse, and 0 when that
@@ -42,35 +51,27 @@ void vaim_gpu_set_device_mode(uint32_t index, int mode);
 int vaim_gpu_tune_result(int slot, int* mode_out, double* rates, int rate_n, int* measured,
                          char* platform, size_t platform_len);
 
-// 1 times single, lanes, and sparse after the limb check when a mode was set.
-// Automatic selection times each kernel once and does not bench again.
-// A negative value keeps VAIM_OPENCL_BENCH. 0 turns the bench off.
-void vaim_gpu_set_bench(int on);
-
-// 0 keeps VAIM_OPENCL_BATCH, which defaults to 131072 and shrinks to fit.
-// A power of two from 65536 through 2097152 is the largest batch the next
-// open will try. A size the device cannot hold in one buffer steps down.
-void vaim_gpu_set_batch(uint32_t nonces);
-
 // Copies the last check or open failure. Returns 1 when a message is stored.
 int vaim_gpu_check_message(char* out, size_t len);
 
-// List devices without opening one. `lines` receives one row per GPU:
+// List devices without opening one. `platform` follows VaimGpuOpenOpts.platform.
+// `lines` receives one row per GPU:
 //   index \t name \t pci \t slot \n
 // Indexes count from 0. `slot` is -1 because nothing was opened.
 // Returns how many devices were listed, or -1 when the buffer cannot hold
 // every row. A -1 leaves the buffer empty.
-int vaim_gpu_list(char* lines, size_t len);
+int vaim_gpu_list(const char* platform, char* lines, size_t len);
 
-// Open the requested 0-based devices. A null list or a count of 0 opens every
-// listed GPU, up to 8. Each device that matches the CPU limb becomes one slot,
-// in request order. Per-device modes set before this call are consumed here.
+// Open the requested 0-based devices. A null opts pointer keeps every default.
+// A null list or a count of 0 opens every listed GPU, up to 8. Each device that
+// matches the CPU limb becomes one slot, in request order.
 // `lines` receives one row per listed GPU:
 //   index \t name \t pci \t slot \n
 // `slot` starts at 0, or -1 when that GPU was not selected.
 // Returns how many devices are ready to hash, or -1 when the buffer cannot
 // hold every row. A -1 leaves the buffer empty.
-int vaim_gpu_open(const uint32_t* indexes, uint32_t count, char* lines, size_t len);
+int vaim_gpu_open(const VaimGpuOpenOpts* opts, const uint32_t* indexes, uint32_t count, char* lines,
+                  size_t len);
 
 // Upload the prepared 64-byte buffer, the pristine key, the counter position,
 // and the target limb. The key is VAIM_KEY_BYTES.

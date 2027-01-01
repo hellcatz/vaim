@@ -12,17 +12,21 @@
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use crate::error::Error;
 use crate::log;
 use crate::state::{Shared, Snapshot};
 use crate::stratum;
 
 /// A line longer than this is dropped. It is not run as a command.
 const MAX_LINE: usize = 8192;
+
+/// Connections handled at once. A later connection is closed.
+const CLIENT_CAP: usize = 8;
 
 /// Port used when a bind gives an address and no port.
 pub const DEFAULT_PORT: u16 = 4068;
@@ -58,7 +62,7 @@ impl WriteAllow {
     }
 }
 
-pub fn parse_bind(value: &str) -> Result<Option<Bind>, String> {
+pub fn parse_bind(value: &str) -> Result<Option<Bind>, Error> {
     if value == "0" {
         return Ok(None);
     }
@@ -83,16 +87,13 @@ pub fn parse_bind(value: &str) -> Result<Option<Bind>, String> {
     Ok(Some(Bind { addr, port }))
 }
 
-fn bind_error(value: &str) -> String {
-    log::fail(
-        "config",
-        format!(
-            "Invalid command bind value={value}; use a port such as 4068 or an address such as 127.0.0.1:4068"
-        ),
-    )
+fn bind_error(value: &str) -> Error {
+    Error::config(format!(
+        "Invalid command bind value={value}; use a port such as 4068 or an address such as 127.0.0.1:4068"
+    ))
 }
 
-pub fn parse_allow(value: &str) -> Result<Vec<WriteAllow>, String> {
+pub fn parse_allow(value: &str) -> Result<Vec<WriteAllow>, Error> {
     if value.trim().is_empty() {
         return Err(allow_error(value));
     }
@@ -119,7 +120,7 @@ pub fn parse_allow(value: &str) -> Result<Vec<WriteAllow>, String> {
     Ok(out)
 }
 
-fn parse_allow_spec(spec: &str, entry: &str, write: bool) -> Result<WriteAllow, String> {
+fn parse_allow_spec(spec: &str, entry: &str, write: bool) -> Result<WriteAllow, Error> {
     if spec == "0/0" {
         return Ok(WriteAllow {
             network: Ipv4Addr::UNSPECIFIED,
@@ -146,13 +147,10 @@ fn parse_allow_spec(spec: &str, entry: &str, write: bool) -> Result<WriteAllow, 
     })
 }
 
-fn allow_error(value: &str) -> String {
-    log::fail(
-        "config",
-        format!(
-            "Allow entry value={value} is not an address; use ip, ip/prefix, W:ip, R:ip, or 0/0"
-        ),
-    )
+fn allow_error(value: &str) -> Error {
+    Error::config(format!(
+        "Allow entry value={value} is not an address; use ip, ip/prefix, W:ip, R:ip, or 0/0"
+    ))
 }
 
 /// An empty list accepts every peer that reached this socket. A list accepts
@@ -167,16 +165,30 @@ pub fn connection_allowed(peer: IpAddr, allow: &[WriteAllow]) -> bool {
     }
 }
 
-/// An empty list is read-only. On a list, only `W:` and a bare address may
-/// change the miner.
+/// An empty list is read-only. The longest matching prefix wins. `R:` on that
+/// prefix forces read-only, including when a shorter entry is `W:`.
 pub fn writes_allowed(peer: IpAddr, allow: &[WriteAllow]) -> bool {
     if allow.is_empty() {
         return false;
     }
-    match peer {
-        IpAddr::V4(ip) => allow.iter().any(|entry| entry.write && entry.matches(ip)),
-        IpAddr::V6(_) => false,
+    let IpAddr::V4(ip) = peer else {
+        return false;
+    };
+    let mut best: Option<&WriteAllow> = None;
+    for entry in allow {
+        if !entry.matches(ip) {
+            continue;
+        }
+        match best {
+            None => best = Some(entry),
+            Some(current) if entry.prefix > current.prefix => best = Some(entry),
+            Some(current) if entry.prefix == current.prefix && !entry.write && current.write => {
+                best = Some(entry);
+            }
+            Some(_) => {}
+        }
     }
+    best.is_some_and(|entry| entry.write)
 }
 
 pub fn serve(shared: Arc<Shared>, addr: Ipv4Addr, port: u16, allow: Vec<WriteAllow>) {
@@ -197,12 +209,36 @@ pub fn serve(shared: Arc<Shared>, addr: Ipv4Addr, port: u16, allow: Vec<WriteAll
 
 fn serve_listener(listener: TcpListener, shared: Arc<Shared>, allow: &[WriteAllow]) {
     listener.set_nonblocking(true).ok();
+    let inflight = Arc::new(AtomicUsize::new(0));
     loop {
         if shared.shutdown.load(Ordering::Relaxed) {
             break;
         }
         match listener.accept() {
-            Ok((stream, _)) => handle_client(stream, &shared, allow),
+            Ok((stream, _)) => {
+                if !reserve_client(&inflight) {
+                    drop(stream);
+                    continue;
+                }
+                let shared = Arc::clone(&shared);
+                let allow = allow.to_vec();
+                let slot = Arc::clone(&inflight);
+                if let Err(err) = thread::Builder::new()
+                    .name("control-client".to_string())
+                    .spawn(move || {
+                        let _slot = ClientSlot(slot);
+                        handle_client(stream, &shared, &allow);
+                    })
+                {
+                    inflight.fetch_sub(1, Ordering::Relaxed);
+                    log::error(
+                        "api",
+                        &format!(
+                            "Cannot start a control client thread; the connection was dropped: {err}"
+                        ),
+                    );
+                }
+            }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(200));
             }
@@ -216,6 +252,30 @@ fn serve_listener(listener: TcpListener, shared: Arc<Shared>, allow: &[WriteAllo
                 break;
             }
         }
+    }
+}
+
+fn reserve_client(inflight: &AtomicUsize) -> bool {
+    loop {
+        let current = inflight.load(Ordering::Relaxed);
+        if current >= CLIENT_CAP {
+            return false;
+        }
+        if inflight
+            .compare_exchange_weak(current, current + 1, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return true;
+        }
+    }
+}
+
+/// Releases one client slot when the handler thread ends, including a panic.
+struct ClientSlot(Arc<AtomicUsize>);
+
+impl Drop for ClientSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -304,7 +364,7 @@ fn dispatch(cmd: &str, param: &str, shared: &Shared, writes: bool) -> Option<Str
         "histo" | "scanlog" => Some(String::new()),
         "hwinfo" => Some(hwinfo_text(shared)),
         "meminfo" => Some("STATS=0;HASHLOG=0;MEM=0|".to_string()),
-        "sensors" => Some(crate::telemetry::sensors_payload(&shared.sensors_report())),
+        "sensors" => Some(crate::sensors::sensors_payload(&shared.sensors_report())),
         "help" => Some(help_text(writes)),
         "quit" => {
             shared.request_shutdown();
@@ -357,8 +417,8 @@ fn pool_text(snap: &Snapshot, param: &str) -> String {
     let Some(pool) = snap.pool_views.get(index) else {
         return String::new();
     };
-    let url = &pool.url;
-    let label = pool_label(&pool.name, url);
+    let [label, url, user, job] =
+        control_pool_fields(&pool.name, &pool.url, &pool.wallet, &pool.job_id);
     let (n2sz, n2) = extranonce_fields(&pool.extranonce);
     let ping = if pool.latency_ms < 0 {
         0
@@ -374,16 +434,14 @@ fn pool_text(snap: &Snapshot, param: &str) -> String {
         (pool.disconnects, pool.uptime, pool.last_share_secs)
     };
     format!(
-        "POOL={label};ALGO=verus;URL={url};USER={};SOLV={};ACC={};REJ={};STALE={};H={};\
-         JOB={};DIFF={};BEST={};N2SZ={n2sz};N2={n2};PING={ping};DISCO={disco};WAIT={};\
+        "POOL={label};ALGO=verus;URL={url};USER={user};SOLV={};ACC={};REJ={};STALE={};H={};\
+         JOB={job};DIFF={};BEST={};N2SZ={n2sz};N2={n2};PING={ping};DISCO={disco};WAIT={};\
          UPTIME={uptime};LAST={last}|",
-        pool.wallet,
         pool.solved,
         pool.accepted,
         pool.rejected,
         pool.stale,
         pool.height,
-        pool.job_id,
         stratum::diff_text(pool.share_diff),
         stratum::diff_text(pool.best),
         pool.wait_secs,
@@ -439,7 +497,7 @@ fn help_text(writes: bool) -> String {
 }
 
 fn hwinfo_text(shared: &Shared) -> String {
-    let cpus = std::thread::available_parallelism()
+    let cpus = thread::available_parallelism()
         .map(|count| count.get())
         .unwrap_or(1);
     let temp = shared
@@ -471,6 +529,7 @@ fn hold_text(shared: &Shared, param: &str, pause: bool) -> String {
 }
 
 fn seturl(shared: &Shared, param: &str) -> String {
+    let param = log::printable_ascii(param);
     if param.is_empty() {
         return if shared.rotate() {
             "ok|".to_string()
@@ -479,7 +538,11 @@ fn seturl(shared: &Shared, param: &str) -> String {
         };
     }
     let current = shared.endpoint();
-    match stratum::parse_pool_url(param, &current.wallet, &current.password, false) {
+    // A URL with no scheme keeps the TLS choice of the pool it is added beside.
+    // An explicit scheme, including stratum+tcp, is left as written. Passing
+    // the current flag for every URL would force TLS onto stratum+tcp.
+    let force_ssl = !param.contains("://") && current.ssl;
+    match stratum::parse_pool_url(&param, &current.wallet, &current.password, force_ssl) {
         Ok(endpoint) => {
             if shared.append_pool(endpoint) {
                 "ok|".to_string()
@@ -509,16 +572,22 @@ fn switchpool(shared: &Shared, param: &str) -> String {
     }
 }
 
-fn pool_label(name: &str, url: &str) -> String {
-    let cleaned: String = name
-        .chars()
+/// Drop the characters that would split a control-socket record.
+pub fn scrub_control_field(text: &str) -> String {
+    text.chars()
         .filter(|ch| !matches!(ch, ';' | '|' | '=' | '\n' | '\r' | '\0'))
-        .collect();
-    if cleaned.is_empty() {
-        url.to_string()
-    } else {
-        cleaned
-    }
+        .collect()
+}
+
+/// Pool name, URL, wallet, and job id after the record filter.
+/// An empty name uses the filtered URL as the label.
+pub fn control_pool_fields(name: &str, url: &str, user: &str, job: &str) -> [String; 4] {
+    let name = scrub_control_field(name);
+    let url = scrub_control_field(url);
+    let user = scrub_control_field(user);
+    let job = scrub_control_field(job);
+    let label = if name.is_empty() { url.clone() } else { name };
+    [label, url, user, job]
 }
 
 fn extranonce_fields(stored: &str) -> (usize, String) {

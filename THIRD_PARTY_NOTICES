@@ -1,11 +1,10 @@
 vaim
 Copyright (C) 2026 hellcatz
-Licensed under the MIT License (see LICENSE).
+vaim is licensed under MIT and Apache-2.0; see LICENSE.
 
 Project Code
-vaim's Rust sources, MIT-headed native files, and build scripts are copyright (C) 2026 hellcatz, MIT
-native/cpu_lanes.cpp, native/cpu_stock.cpp, native/cpu_single.cpp, native/cpu_single_a53.cpp, and native/cpu_single_a72.cpp are copyright (C) 2026 hellcatz, Apache-2.0, derived from VerusCoin verus_clhash.cpp.
-native/verus_opencl.cl, native/opencl_single.cl, native/opencl_lanes.cl, and native/opencl_sparse.cl are copyright (C) 2026 hellcatz, Apache-2.0, derived from that same clhash.
+vaim's own source files are copyright (C) 2026 hellcatz. Each file's SPDX header states its license.
+Files marked Apache-2.0 are derived from VerusCoin verus_clhash.cpp at 09f8bfa (Michael Toutonghi; Daniel Lemire and Owen Kaser).
 
 Third-Party Code Built Into vaim
 - uint256.h: Copyright (c) 2009-2010 Satoshi Nakamoto; Copyright (c) 2009-2014 The Bitcoin Core developers. MIT (Bitcoin Core). Reduced to the 32-byte seed blob the VerusHash key uses.
@@ -19,19 +18,18 @@ Third-Party Code Built Into vaim
 Rust Crates
 - cfg-if 1.0.5: Copyright (c) 2014 Alex Crichton. MIT / Apache-2.0.
 - getrandom 0.2.17: Copyright (c) 2018-2024 The rust-random Project Developers; Copyright (c) 2014 The Rust Project Developers. MIT / Apache-2.0.
-- itoa 1.0.19: Copyright (c) David Tolnay. MIT / Apache-2.0. zmij 1.0.23: Copyright (c) David Tolnay. MIT.
-- libc 0.2.191: Copyright (c) The Rust Project Developers. MIT / Apache-2.0.
-- log 0.4.35: Copyright (c) 2014 The Rust Project Developers. MIT / Apache-2.0.
+- itoa 1.0.19: Copyright (c) David Tolnay. MIT / Apache-2.0. zmij 1.0.23: Copyright (c) David Tolnay. MIT. Based on vitaut/zmij, Copyright (c) 2025 Victor Zverovich.
+- libc 0.2.192: Copyright (c) The Rust Project Developers. MIT / Apache-2.0.
 - memchr 2.8.4: Copyright (c) 2015 Andrew Gallant. MIT / Unlicense.
 - once_cell 1.21.4: MIT / Apache-2.0.
 - openssl-probe 0.2.2: Copyright (c) 2014 Alex Crichton. MIT / Apache-2.0.
 - ring 0.17.14: Copyright 2015-2025 Brian Smith. Apache-2.0 (BoringSSL) and ISC.
 - rustls 0.23.49, rustls-native-certs 0.8.5: Copyright (c) 2016 Joseph Birr-Pixton. Apache-2.0 / ISC / MIT.
 - rustls-pki-types 1.16.0: Copyright (c) 2023 Dirkjan Ochtman. MIT / Apache-2.0.
-- rustls-webpki 0.103.17: Copyright 2015 Brian Smith. ISC. untrusted 0.9.0: Copyright 2015-2016 Brian Smith. ISC.
-- schannel 0.1.31: Copyright (c) 2015 steffengy. MIT.
+- rustls-webpki 0.103.17: Copyright 2015 Brian Smith. Copyright 2023 Daniel McCarney. Copyright 2022 Rafael Fernandez Lopez. ISC. untrusted 0.9.0: Copyright 2015-2016 Brian Smith. ISC.
+- schannel 0.1.31: Copyright (c) 2015 steffengy. Portions of src/link.rs copyright (c) Microsoft Corporation. MIT.
 - serde_core 1.0.230: Copyright (c) Erick Tryzelaar and David Tolnay. MIT / Apache-2.0.
-- serde_json 1.0.157: MIT / Apache-2.0.
+- serde_json 1.0.158: MIT / Apache-2.0.
 - subtle 2.6.1: Copyright (c) 2016-2017 Isis Agora Lovecruft, Henry de Valence; Copyright (c) 2016-2024 Isis Agora Lovecruft. BSD-3-Clause.
 - zeroize 1.9.2: Copyright (c) 2018-2026 The RustCrypto Project Developers. MIT / Apache-2.0.
 
@@ -1657,6 +1655,8 @@ ISC, Brian Smith, for rustls-webpki
 --------------------------------------------------------------------------------
 
 Copyright 2015 Brian Smith.
+Copyright 2023 Daniel McCarney.
+Copyright 2022 Rafael Fernandez Lopez.
 
 Permission to use, copy, modify, and/or distribute this software for any
 purpose with or without fee is hereby granted, provided that the above
