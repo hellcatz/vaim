@@ -6,11 +6,21 @@
 //! It does not open sockets. The miner loop does that.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
+use crate::error::{Error, ErrorKind};
 use crate::job::{self, Job};
+
+fn proto(message: impl Into<String>) -> Error {
+    Error::bare(ErrorKind::Protocol, message)
+}
+
+fn pool_url(message: impl Into<String>) -> Error {
+    Error::bare(ErrorKind::Config, message)
+}
 
 const fn copy_into(buf: &mut [u8], mut at: usize, bytes: &[u8]) -> usize {
     let mut i = 0;
@@ -125,7 +135,7 @@ pub fn parse_pool_url(
     fallback_wallet: &str,
     fallback_password: &str,
     force_ssl: bool,
-) -> Result<PoolEndpoint, String> {
+) -> Result<PoolEndpoint, Error> {
     let ssl = force_ssl || scheme_uses_tls(input);
     let rest = input
         .find("://")
@@ -151,27 +161,31 @@ pub fn parse_pool_url(
         }
     }
     if wallet.is_empty() {
-        return Err("Wallet is required; pass -u or put the wallet in the pool URL".into());
+        return Err(pool_url(
+            "Wallet is required; pass -u or put the wallet in the pool URL",
+        ));
     }
     let (host, port_raw) = split_host_port(hostport)
         .ok()
         .and_then(|(host, port)| port.map(|port| (host, port)))
         .ok_or_else(|| {
-            "Pool URL is missing the server port; use -o stratum+tcp://wallet@host:port".to_string()
+            pool_url("Pool URL is missing the server port; use -o stratum+tcp://wallet@host:port")
         })?;
     if host.is_empty() {
-        return Err(
-            "Pool URL is missing the server host; use -o stratum+tcp://wallet@host:port".into(),
-        );
+        return Err(pool_url(
+            "Pool URL is missing the server host; use -o stratum+tcp://wallet@host:port",
+        ));
     }
     let port_raw = port_raw.split('#').next().unwrap_or(port_raw);
     let port: u16 = port_raw.parse().map_err(|_| {
-        format!("Invalid server port value={port_raw}; use a number from 1 to 65535")
+        pool_url(format!(
+            "Invalid server port value={port_raw}; use a number from 1 to 65535"
+        ))
     })?;
     if port == 0 {
-        return Err(format!(
+        return Err(pool_url(format!(
             "Invalid server port value={port_raw}; use a number from 1 to 65535"
-        ));
+        )));
     }
 
     Ok(PoolEndpoint {
@@ -225,10 +239,11 @@ pub struct Assembler {
     target_pool: Option<String>,
     target_rev: Option<String>,
     notify: Option<Notify>,
+    wide_target_logged: bool,
 }
 
 impl Assembler {
-    pub fn set_extranonce(&mut self, hex_str: &str) -> Result<Option<WorkTemplate>, String> {
+    pub fn set_extranonce(&mut self, hex_str: &str) -> Result<Option<WorkTemplate>, Error> {
         validate_extranonce(hex_str)?;
         let saved = self.extranonce.clone();
         self.extranonce = Some(hex_str.to_string());
@@ -241,12 +256,11 @@ impl Assembler {
         }
     }
 
-    pub fn set_target(&mut self, hex_str: &str) -> Result<Option<WorkTemplate>, String> {
-        if hex_str.len() != 64 {
-            return Err(format!(
-                "Share target must be 64 hex characters, got {}",
-                hex_str.len()
-            ));
+    pub fn set_target(&mut self, hex_str: &str) -> Result<Option<WorkTemplate>, Error> {
+        let wide = classify_share_target(hex_str)?;
+        if wide && !self.wide_target_logged {
+            self.wide_target_logged = true;
+            crate::log::warn("pool", "Share target matches nearly every hash");
         }
         let rev = reverse_hex_bytes(hex_str)?;
         let saved_pool = self.target_pool.clone();
@@ -263,12 +277,11 @@ impl Assembler {
         }
     }
 
-    pub fn set_notify(&mut self, notify: Notify) -> Result<Option<WorkTemplate>, String> {
+    pub fn set_notify(&mut self, notify: Notify) -> Result<Option<WorkTemplate>, Error> {
         if !job_id_ok(&notify.job_id) {
-            return Err(
-                "Job id is empty, longer than 31 bytes, or contains a space or a control character"
-                    .into(),
-            );
+            return Err(proto(
+                "Job id is empty, longer than 31 bytes, or contains a space or a control character",
+            ));
         }
         // Publish skips the header check until a target exists. A bad notify
         // saved in that gap would stay after the target update rolls back.
@@ -286,7 +299,7 @@ impl Assembler {
 
     /// Reject a notify that cannot become a job. The stand-in target is only
     /// for that check; the stored target is applied later by `publish`.
-    fn check_notify(&self, notify: &Notify) -> Result<(), String> {
+    fn check_notify(&self, notify: &Notify) -> Result<(), Error> {
         let header = header_hex(notify)?;
         let extranonce = self.extranonce.clone().unwrap_or_else(|| "00".to_string());
         let target = "00".repeat(32);
@@ -299,7 +312,7 @@ impl Assembler {
         Ok(())
     }
 
-    fn publish(&mut self) -> Result<Option<WorkTemplate>, String> {
+    fn publish(&mut self) -> Result<Option<WorkTemplate>, Error> {
         let (Some(extranonce), Some(target_rev), Some(target_pool), Some(notify)) = (
             self.extranonce.clone(),
             self.target_rev.clone(),
@@ -315,12 +328,13 @@ impl Assembler {
         );
         let mut jobs = [Job::default(), Job::default(), Job::default()];
         job::parse_job_line(&line, &mut jobs)?;
+        let solution_hex = job::hex_encode(&jobs[1].solution[..jobs[1].solution_len]);
         // Shared::publish assigns a process-wide generation. A fresh assembler
         // on reconnect must not hand out generation 1 again.
         Ok(Some(WorkTemplate {
             generation: 0,
             line,
-            pool_solution_hex: notify.solution,
+            pool_solution_hex: solution_hex,
             job_id: notify.job_id,
             target_hex: target_pool,
             extranonce,
@@ -525,15 +539,15 @@ pub fn height_from_text(text: &str) -> Option<u64> {
     None
 }
 
-pub fn notify_from_params(params: &[Value], first: bool) -> Result<Notify, String> {
+pub fn notify_from_params(params: &[Value], first: bool) -> Result<Notify, Error> {
     if params.len() < 8 {
-        return Err("Pool job is missing fields".into());
+        return Err(proto("Pool job is missing fields"));
     }
-    let text = |index: usize, name: &str| -> Result<String, String> {
+    let text = |index: usize, name: &str| -> Result<String, Error> {
         params[index]
             .as_str()
             .map(|value| value.to_string())
-            .ok_or_else(|| format!("Field {name} is not a string"))
+            .ok_or_else(|| proto(format!("Field {name} is not a string")))
     };
     let mut clean = params[7].as_bool().unwrap_or(false);
     if first {
@@ -544,7 +558,7 @@ pub fn notify_from_params(params: &[Value], first: bool) -> Result<Notify, Strin
     let solution = match params.get(8) {
         None | Some(Value::Null) => "07".to_string(),
         Some(Value::String(value)) => value.clone(),
-        Some(_) => return Err("Solution is not a string".into()),
+        Some(_) => return Err(proto("Solution is not a string")),
     };
     Ok(Notify {
         job_id: text(0, "job id")?,
@@ -559,7 +573,7 @@ pub fn notify_from_params(params: &[Value], first: bool) -> Result<Notify, Strin
     })
 }
 
-fn header_hex(notify: &Notify) -> Result<String, String> {
+fn header_hex(notify: &Notify) -> Result<String, Error> {
     let mut raw = Vec::with_capacity(108);
     for (name, field, size) in [
         ("version", notify.version.as_str(), 4usize),
@@ -571,17 +585,37 @@ fn header_hex(notify: &Notify) -> Result<String, String> {
     ] {
         let bytes = decode_hex(name, field)?;
         if bytes.len() != size {
-            return Err(format!(
+            return Err(proto(format!(
                 "Field {name} must be {size} bytes, got {}",
                 bytes.len()
-            ));
+            )));
         }
         raw.extend(bytes);
     }
     Ok(job::hex_encode(&raw))
 }
 
-fn reverse_hex_bytes(hex_str: &str) -> Result<String, String> {
+/// True when the reversed target's high byte is 0xff, so nearly every hash is a share.
+/// The target is still accepted. Low-difficulty pools are legitimate.
+pub fn classify_share_target(hex_str: &str) -> Result<bool, Error> {
+    if hex_str.len() != 64 {
+        return Err(proto(format!(
+            "Share target must be 64 hex characters, got {}",
+            hex_str.len()
+        )));
+    }
+    let rev = reverse_hex_bytes(hex_str)?;
+    Ok(share_target_nearly_all(&rev))
+}
+
+fn share_target_nearly_all(reversed_hex: &str) -> bool {
+    let bytes = reversed_hex.as_bytes();
+    bytes.len() >= 2
+        && bytes[bytes.len() - 2].eq_ignore_ascii_case(&b'f')
+        && bytes[bytes.len() - 1].eq_ignore_ascii_case(&b'f')
+}
+
+fn reverse_hex_bytes(hex_str: &str) -> Result<String, Error> {
     let mut bytes = decode_hex("share target", hex_str)?;
     bytes.reverse();
     Ok(job::hex_encode(&bytes))
@@ -589,7 +623,7 @@ fn reverse_hex_bytes(hex_str: &str) -> Result<String, String> {
 
 /// The tail holds the pool nonce and a 4-byte counter. Longer than 11 bytes,
 /// empty, or non-hex disables the pool instead of keeping a bad job.
-fn validate_extranonce(hex_str: &str) -> Result<(), String> {
+fn validate_extranonce(hex_str: &str) -> Result<(), Error> {
     let bytes = match decode_hex("extra nonce", hex_str) {
         Ok(bytes) => bytes,
         Err(err) => {
@@ -610,8 +644,8 @@ fn validate_extranonce(hex_str: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn incompatible_nonce(message: String) -> String {
-    crate::log::fail("job", message)
+fn incompatible_nonce(message: impl Into<String>) -> Error {
+    Error::protocol(message)
 }
 
 /// A job is clean on the first previous-block hash, when those bytes change,
@@ -623,12 +657,12 @@ pub fn clean_from_prevhash(previous: Option<&[u8]>, prev_hex: &str) -> bool {
     !matches!(previous, Some(prev) if prev == next.as_slice())
 }
 
-pub fn decode_hex(name: &str, hex_str: &str) -> Result<Vec<u8>, String> {
+pub fn decode_hex(name: &str, hex_str: &str) -> Result<Vec<u8>, Error> {
     if !hex_str.len().is_multiple_of(2) {
-        return Err(format!("Field {name} has an odd hex length"));
+        return Err(proto(format!("Field {name} has an odd hex length")));
     }
     if !hex_str.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(format!("Field {name} is not hex"));
+        return Err(proto(format!("Field {name} is not hex")));
     }
     let bytes = hex_str.as_bytes();
     let mut out = Vec::with_capacity(bytes.len() / 2);
@@ -668,7 +702,7 @@ pub enum Effect {
     Notify(Notify),
     Disconnect,
     /// `Err` is a malformed target. The miner reconnects to the configured pool.
-    Reconnect(Result<Reconnect, String>),
+    Reconnect(Result<Reconnect, Error>),
     Accepted {
         id: u64,
         latency_ms: i64,
@@ -751,7 +785,7 @@ impl Session {
             json!([self.wallet, job_id, ntime, extra, solution]),
         ) {
             Ok(sent) => sent,
-            Err(err) => return SubmitOut::Stopped(err),
+            Err(err) => return SubmitOut::Stopped(err.to_string()),
         };
         self.submit_sent_at.insert(id, Instant::now());
         SubmitOut::Send { line, note, id }
@@ -780,12 +814,13 @@ impl Session {
                 "Ignored a pool message that is not an object".into(),
             )];
         };
-        // An error object with no result is still the reply to a submit.
+        // A method is a notification or a request, whatever else it carries.
+        // An error object with no method is still the reply to a submit.
         // Leaving it pending credits the next accept to the wrong share.
-        if object.contains_key("result") || object.contains_key("error") {
-            self.handle_result(object)
-        } else if object.contains_key("method") {
+        if object.contains_key("method") {
             self.handle_method(object, hashrate_mhs)
+        } else if object.contains_key("result") || object.contains_key("error") {
+            self.handle_result(object)
         } else {
             vec![Effect::Warn(
                 "Ignored a pool message with no method or result".into(),
@@ -804,7 +839,7 @@ impl Session {
         match method.as_str() {
             "mining.submit" => {
                 let latency_ms = self.take_latency(id);
-                if json_truthy(&result) {
+                if !reply_has_error(object) && json_truthy(&result) {
                     vec![Effect::Accepted { id, latency_ms }]
                 } else {
                     let reason = object
@@ -820,7 +855,7 @@ impl Session {
             }
             "mining.subscribe" => self.finish_subscribe(object, &result),
             "mining.authorize" => {
-                if !json_truthy(&result) {
+                if reply_has_error(object) || !json_truthy(&result) {
                     return vec![
                         Effect::Error(format!(
                             "Pool rejected the miner wallet={}; check the wallet and password",
@@ -843,7 +878,7 @@ impl Session {
                 effects
             }
             "mining.extranonce.subscribe" => {
-                let accepted = json_truthy(&result);
+                let accepted = !reply_has_error(object) && json_truthy(&result);
                 if accepted {
                     vec![
                         Effect::Xnsub(true),
@@ -922,7 +957,7 @@ impl Session {
     }
 
     fn finish_subscribe(&mut self, object: &Map<String, Value>, result: &Value) -> Vec<Effect> {
-        if subscribe_error(object) {
+        if reply_has_error(object) {
             return self.subscribe_fallback();
         }
         let Some(extra) = result
@@ -954,25 +989,26 @@ impl Session {
     fn request(&mut self, method: &str, params: Value) -> Effect {
         match self.request_line(method, params) {
             Ok((_id, line)) => Effect::Send(line),
-            Err(err) => Effect::Error(err),
+            Err(err) => Effect::Error(err.to_string()),
         }
     }
 
-    fn alloc_id(&mut self) -> Result<u64, String> {
+    fn alloc_id(&mut self) -> Result<u64, Error> {
         let id = self.next_id;
         if self.methods.contains_key(&id) {
-            return Err(format!(
+            return Err(proto(format!(
                 "Stratum request id is still in use id={id}; disconnecting so the pool can be tried again"
-            ));
+            )));
         }
         self.next_id = self.next_id.checked_add(1).ok_or_else(|| {
-            "Stratum request id counter would wrap; disconnecting so the pool can be tried again"
-                .to_string()
+            proto(
+                "Stratum request id counter would wrap; disconnecting so the pool can be tried again",
+            )
         })?;
         Ok(id)
     }
 
-    fn request_line(&mut self, method: &str, params: Value) -> Result<(u64, String), String> {
+    fn request_line(&mut self, method: &str, params: Value) -> Result<(u64, String), Error> {
         let id = self.alloc_id()?;
         self.methods.insert(id, method.to_string());
         let line = serde_json::to_string(&json!({
@@ -1001,7 +1037,9 @@ impl Session {
     }
 }
 
-fn subscribe_error(object: &Map<String, Value>) -> bool {
+/// Missing, null, and false mean the pool reported no error.
+/// Any other value is an error, including 0 and "0".
+fn reply_has_error(object: &Map<String, Value>) -> bool {
     match object.get("error") {
         None | Some(Value::Null) | Some(Value::Bool(false)) => false,
         Some(_) => true,
@@ -1092,7 +1130,7 @@ pub fn os_name() -> &'static str {
 
 /// `client.reconnect` params are `[hostname, port, waittime]`.
 /// A missing list, null, or empty host and port keep the current endpoint.
-pub fn parse_reconnect(params: Option<&Value>) -> Result<Reconnect, String> {
+pub fn parse_reconnect(params: Option<&Value>) -> Result<Reconnect, Error> {
     let Some(params) = params else {
         return Ok(empty_reconnect());
     };
@@ -1100,7 +1138,7 @@ pub fn parse_reconnect(params: Option<&Value>) -> Result<Reconnect, String> {
         return Ok(empty_reconnect());
     }
     let Some(items) = params.as_array() else {
-        return Err("reconnect params are not a list".into());
+        return Err(proto("reconnect params are not a list"));
     };
     let host = match items.first() {
         None => None,
@@ -1129,57 +1167,118 @@ fn empty_reconnect() -> Reconnect {
     }
 }
 
-fn parse_reconnect_host(value: &Value) -> Result<Option<String>, String> {
+fn parse_reconnect_host(value: &Value) -> Result<Option<String>, Error> {
     match value {
         Value::Null => Ok(None),
         Value::String(text) if text.is_empty() => Ok(None),
         Value::String(text) if reconnect_host_ok(text) => Ok(Some(text.clone())),
-        _ => Err("reconnect hostname is invalid".into()),
+        _ => Err(proto("reconnect hostname is invalid")),
     }
 }
 
-fn parse_reconnect_port(value: &Value) -> Result<Option<u16>, String> {
+fn parse_reconnect_port(value: &Value) -> Result<Option<u16>, Error> {
     let parsed = match value {
         Value::Null => return Ok(None),
         Value::String(text) if text.is_empty() => return Ok(None),
         Value::String(text) => {
             if !text.bytes().all(|byte| byte.is_ascii_digit()) {
-                return Err("reconnect port is invalid".into());
+                return Err(proto("reconnect port is invalid"));
             }
             text.parse::<u64>()
-                .map_err(|_| "reconnect port is invalid".to_string())?
+                .map_err(|_| proto("reconnect port is invalid"))?
         }
         Value::Number(number) => number
             .as_u64()
-            .ok_or_else(|| "reconnect port is invalid".to_string())?,
-        _ => return Err("reconnect port is invalid".into()),
+            .ok_or_else(|| proto("reconnect port is invalid"))?,
+        _ => return Err(proto("reconnect port is invalid")),
     };
     if parsed == 0 {
         return Ok(None);
     }
     if parsed > u64::from(u16::MAX) {
-        return Err("reconnect port is invalid".into());
+        return Err(proto("reconnect port is invalid"));
     }
     Ok(Some(parsed as u16))
 }
 
-fn parse_reconnect_wait(value: &Value) -> Result<u64, String> {
+fn parse_reconnect_wait(value: &Value) -> Result<u64, Error> {
     let parsed = match value {
         Value::Null => return Ok(0),
         Value::String(text) if text.is_empty() => return Ok(0),
         Value::String(text) => {
             if !text.bytes().all(|byte| byte.is_ascii_digit()) {
-                return Err("reconnect wait is invalid".into());
+                return Err(proto("reconnect wait is invalid"));
             }
             text.parse::<u64>()
-                .map_err(|_| "reconnect wait is invalid".to_string())?
+                .map_err(|_| proto("reconnect wait is invalid"))?
         }
         Value::Number(number) => number
             .as_u64()
-            .ok_or_else(|| "reconnect wait is invalid".to_string())?,
-        _ => return Err("reconnect wait is invalid".into()),
+            .ok_or_else(|| proto("reconnect wait is invalid"))?,
+        _ => return Err(proto("reconnect wait is invalid")),
     };
     Ok(parsed.min(MAX_RECONNECT_WAIT))
+}
+
+/// Redirects followed on one connection before the miner stays on the current host.
+pub const REDIRECT_HOP_CAP: u8 = 3;
+
+/// Loopback, private, link-local, or unspecified, including an IPv4-mapped form.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocalRange {
+    Loopback,
+    Private,
+    LinkLocal,
+    Unspecified,
+}
+
+fn local_range(addr: IpAddr) -> Option<LocalRange> {
+    let mapped = match addr {
+        IpAddr::V4(v4) => Some(v4),
+        IpAddr::V6(v6) => v6.to_ipv4_mapped(),
+    };
+    if let Some(v4) = mapped {
+        if v4.is_loopback() {
+            return Some(LocalRange::Loopback);
+        }
+        if v4.is_unspecified() {
+            return Some(LocalRange::Unspecified);
+        }
+        if v4.is_private() {
+            return Some(LocalRange::Private);
+        }
+        if v4.is_link_local() {
+            return Some(LocalRange::LinkLocal);
+        }
+        return None;
+    }
+    let IpAddr::V6(v6) = addr else {
+        return None;
+    };
+    if v6.is_loopback() {
+        return Some(LocalRange::Loopback);
+    }
+    if v6.is_unspecified() {
+        return Some(LocalRange::Unspecified);
+    }
+    let first = v6.segments()[0];
+    if first & 0xfe00 == 0xfc00 {
+        return Some(LocalRange::Private);
+    }
+    if first & 0xffc0 == 0xfe80 {
+        return Some(LocalRange::LinkLocal);
+    }
+    None
+}
+
+/// A trusted reconnect may use `next` when it is a global address, or when
+/// `current` already has an address of that same local kind. An empty
+/// `current` allows only a global address.
+pub fn redirect_address_allowed(current: &[IpAddr], next: IpAddr) -> bool {
+    match local_range(next) {
+        None => true,
+        Some(kind) => current.iter().any(|addr| local_range(*addr) == Some(kind)),
+    }
 }
 
 fn reconnect_host_ok(host: &str) -> bool {

@@ -7,9 +7,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-#[cfg(feature = "opencl")]
-use super::{ClocksMhz, GpuReading, PciAddr};
 use super::{CpuReading, SampleCursor};
+#[cfg(feature = "opencl")]
+use super::{GpuReading, PciAddr};
+#[cfg(feature = "opencl")]
+use crate::sensors::ClocksMhz;
 
 const CPU_NAMES: &[&str] = &["coretemp", "k10temp", "zenpower", "cpu_thermal"];
 

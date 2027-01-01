@@ -23,95 +23,9 @@
 namespace {
 
 #define VAIM_INLINE __attribute__((always_inline)) inline
+#define VAIM_REFRESH_ATTR VAIM_INLINE
 
-struct MulHrs {
-    int16x8_t minu;
-};
-
-VAIM_INLINE MulHrs mulhrs_state() {
-    MulHrs state;
-    state.minu = vdupq_n_s16(INT16_MIN);
-    return state;
-}
-
-VAIM_INLINE __m128i mulhrs(__m128i a, __m128i b, const MulHrs& state) {
-    const int16x8_t x = vreinterpretq_s16_s64(a);
-    const int16x8_t y = vreinterpretq_s16_s64(b);
-    const uint16x8_t wraps = vceqq_s16(vmaxq_s16(x, y), state.minu);
-    return vreinterpretq_s64_s16(vsubq_s16(vqrdmulhq_s16(x, y), vreinterpretq_s16_u16(wraps)));
-}
-
-VAIM_INLINE __m128i clmul_lo_hi(__m128i a) {
-    const uint64x2_t v = vreinterpretq_u64_s64(a);
-    const poly64_t lo = vget_lane_p64(vreinterpret_p64_u64(vget_low_u64(v)), 0);
-    const poly64_t hi = vget_lane_p64(vreinterpret_p64_u64(vget_high_u64(v)), 0);
-    return vreinterpretq_s64_u64(vreinterpretq_u64_p128(vmull_p64(lo, hi)));
-}
-
-VAIM_INLINE __m128i clmul_hi_lo(__m128i a, __m128i b) {
-    const uint64x2_t av = vreinterpretq_u64_s64(a);
-    const uint64x2_t bv = vreinterpretq_u64_s64(b);
-    const poly64_t hi = vget_lane_p64(vreinterpret_p64_u64(vget_high_u64(av)), 0);
-    const poly64_t lo = vget_lane_p64(vreinterpret_p64_u64(vget_low_u64(bv)), 0);
-    return vreinterpretq_s64_u64(vreinterpretq_u64_p128(vmull_p64(hi, lo)));
-}
-
-VAIM_INLINE __m128i aes2_fused(__m128i s, __m128i rk0, __m128i rk1) {
-    uint8x16_t v = vreinterpretq_u8_s64(s);
-    v = vaeseq_u8(v, vdupq_n_u8(0));
-    v = vaesmcq_u8(v);
-    v = vaeseq_u8(v, vreinterpretq_u8_s64(rk0));
-    v = vaesmcq_u8(v);
-    return vreinterpretq_s64_u8(veorq_u8(v, vreinterpretq_u8_s64(rk1)));
-}
-
-VAIM_INLINE void aes2(__m128i& s0, __m128i& s1, const __m128i* keys, uint64_t index) {
-    s0 = aes2_fused(s0, keys[index], keys[index + 2]);
-    s1 = aes2_fused(s1, keys[index + 1], keys[index + 3]);
-}
-
-VAIM_INLINE void mix2(__m128i& s0, __m128i& s1) {
-    const uint32x4_t a = vreinterpretq_u32_s64(s0);
-    const uint32x4_t b = vreinterpretq_u32_s64(s1);
-    s0 = vreinterpretq_s64_u32(vzip1q_u32(a, b));
-    s1 = vreinterpretq_s64_u32(vzip2q_u32(a, b));
-}
-
-VAIM_INLINE int64_t low_i64(__m128i v) {
-    return static_cast<int64_t>(_mm_cvtsi128_si64(v));
-}
-
-VAIM_INLINE __m128i from_i32(int32_t v) {
-    return _mm_cvtsi32_si128(v);
-}
-
-VAIM_INLINE __m128i reduce64(__m128i a) {
-    const __m128i poly = _mm_cvtsi64_si128((1 << 4) + (1 << 3) + (1 << 1) + (1 << 0));
-    const __m128i q2 = clmul_hi_lo(a, poly);
-    const __m128i table = _mm_setr_epi8(
-        0,
-        27,
-        54,
-        45,
-        108,
-        119,
-        90,
-        65,
-        static_cast<char>(216),
-        static_cast<char>(195),
-        static_cast<char>(238),
-        static_cast<char>(245),
-        static_cast<char>(180),
-        static_cast<char>(175),
-        static_cast<char>(130),
-        static_cast<char>(153));
-    const __m128i q3 = _mm_shuffle_epi8(table, _mm_srli_si128(q2, 8));
-    return _mm_xor_si128(q3, _mm_xor_si128(q2, a));
-}
-
-VAIM_INLINE const __m128i* other_buf(const __m128i* pbuf, uint64_t selector) {
-    return pbuf - (((selector & 1) << 1) - 1);
-}
+#include "cpu_single_helpers.h"
 
 // The bodies match the aarch64 cases in single_clhash. acc is an lvalue.
 #define VAIM_BODY_00(acc, prand, prandex, pbuf, other, selector, hrs)                                    \
@@ -419,43 +333,6 @@ extern "C" void haraka512_keyed_hi64(unsigned char* out, const unsigned char* in
 
 namespace {
 
-__attribute__((always_inline)) inline __m128i shuffle_low(uint64_t value, __m128i index) {
-    uint64x2_t data = vdupq_n_u64(0);
-    data = vsetq_lane_u64(value, data, 0);
-    const uint8x16_t out = vqtbl1q_u8(vreinterpretq_u8_u64(data), vreinterpretq_u8_s64(index));
-    return vreinterpretq_s64_u8(out);
-}
-
-__attribute__((always_inline)) inline __m128i set_last_byte(__m128i v, unsigned char byte) {
-    const __m128i mask = _mm_slli_si128(_mm_cvtsi32_si128(0xff), 15);
-    const __m128i placed = _mm_slli_si128(_mm_cvtsi32_si128(byte), 15);
-    return _mm_or_si128(_mm_andnot_si128(mask, v), placed);
-}
-
-// The base stays in registers. The stack image exists only so a runtime
-// counter offset can be written without a 64-byte copy from the job.
-__attribute__((always_inline)) inline void place_nonce(
-    __m128i& w0, __m128i& w1, __m128i& w2, uint32_t at, uint32_t nonce) {
-    alignas(16) unsigned char raw[48];
-    _mm_store_si128(reinterpret_cast<__m128i*>(raw), w0);
-    _mm_store_si128(reinterpret_cast<__m128i*>(raw + 16), w1);
-    _mm_store_si128(reinterpret_cast<__m128i*>(raw + 32), w2);
-    if (at < 48) {
-        const unsigned room = 48u - at;
-        const unsigned len = room < 4u ? room : 4u;
-        std::memcpy(raw + at, &nonce, len);
-    }
-    w0 = _mm_load_si128(reinterpret_cast<const __m128i*>(raw));
-    w1 = _mm_load_si128(reinterpret_cast<const __m128i*>(raw + 16));
-    w2 = _mm_load_si128(reinterpret_cast<const __m128i*>(raw + 32));
-}
-
-__attribute__((always_inline)) inline void refresh_slots(__m128i** slots, uint32_t ofs) {
-    for (int i = 0; i < 64; ++i) {
-        _mm_store_si128(slots[i], *(slots[i] + ofs));
-    }
-}
-
 // Working key plus the pristine image. The move-scratch tail is not included.
 bool key_image_bytes(const VaimSingleJob* job, size_t* bytes) {
     if (job->ofs == 0 || job->ofs > 4096u || job->key_mask == 0 || job->key_mask > (1u << 20)) {
@@ -497,7 +374,7 @@ __m128i* a72_shadow_key(size_t bytes) {
 
 // Compare the pair with two shared-walk calls, then put the main key back.
 __attribute__((cold)) int vaim_a72_accept(const VaimSingleJob* job) {
-    if (job->count < 2) {
+    if (job->count < 2 || job->counter_at > 44u) {
         return 0;
     }
     size_t bytes = 0;
@@ -564,7 +441,8 @@ __attribute__((cold)) int vaim_a72_accept(const VaimSingleJob* job) {
 }
 
 uint32_t vaim_a72_batch(const VaimSingleJob* job) {
-    if (!job || !job->base || !job->hash_key || !job->move_scratch || !job->fill1 || !job->shuf2) {
+    if (!job || !job->base || !job->hash_key || !job->move_scratch || !job->fill1 || !job->shuf2 ||
+        job->counter_at > 44u) {
         return 0;
     }
     if (job->stop && job->stop->load(std::memory_order_relaxed)) {

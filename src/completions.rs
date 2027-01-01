@@ -8,6 +8,7 @@ use std::io::{self, IsTerminal};
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
 
+use crate::error::Error;
 use crate::help;
 use crate::log;
 
@@ -19,14 +20,13 @@ pub(crate) fn requested(args: &[String]) -> bool {
 }
 
 /// Print or install completion. This does not load a config or start mining.
-pub(crate) fn run(args: &[String]) -> Result<(), String> {
+pub(crate) fn run(args: &[String]) -> Result<(), Error> {
     let shell = shell_from(args)?;
     if !SHELLS.contains(&shell.as_str()) {
         let supported = SHELLS.join(", ");
-        return Err(log::fail(
-            "config",
-            format!("Unknown shell shell={shell}; supported: {supported}"),
-        ));
+        return Err(Error::config(format!(
+            "Unknown shell shell={shell}; supported: {supported}"
+        )));
     }
     let script = help::bash_completion_script(&SHELLS.join(" "));
     if !io::stdout().is_terminal() {
@@ -36,13 +36,13 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     install_for_user(&script)
 }
 
-fn shell_from(args: &[String]) -> Result<String, String> {
+fn shell_from(args: &[String]) -> Result<String, Error> {
     for (index, arg) in args.iter().enumerate() {
         if let Some(value) = arg.strip_prefix("--completions=") {
             if value.is_empty() {
                 return Err(missing_shell());
             }
-            return Ok(value.to_string());
+            return Ok(log::printable_ascii(value));
         }
         if arg == "--completions" {
             let Some(value) = args.get(index + 1) else {
@@ -51,32 +51,32 @@ fn shell_from(args: &[String]) -> Result<String, String> {
             if value.is_empty() {
                 return Err(missing_shell());
             }
-            return Ok(value.clone());
+            return Ok(log::printable_ascii(value));
         }
     }
     Err(missing_shell())
 }
 
-fn missing_shell() -> String {
-    log::fail("config", "Missing value for flag=--completions")
+fn missing_shell() -> Error {
+    Error::config("Missing value for flag=--completions")
 }
 
 #[cfg(target_os = "linux")]
-fn install_for_user(script: &str) -> Result<(), String> {
+fn install_for_user(script: &str) -> Result<(), Error> {
     let path = completion_file()?;
     let parent = path
         .parent()
-        .ok_or_else(|| log::fail("config", "Bash completion path has no directory"))?;
+        .ok_or_else(|| Error::config("Bash completion path has no directory"))?;
     std::fs::create_dir_all(parent).map_err(|err| {
-        log::fail(
+        Error::io(
             "config",
             format!("Cannot create {}: {err}", parent.display()),
         )
     })?;
     let mut file = std::fs::File::create(&path)
-        .map_err(|err| log::fail("config", format!("Cannot write {}: {err}", path.display())))?;
+        .map_err(|err| Error::io("config", format!("Cannot write {}: {err}", path.display())))?;
     writeln!(file, "{script}")
-        .map_err(|err| log::fail("config", format!("Cannot write {}: {err}", path.display())))?;
+        .map_err(|err| Error::io("config", format!("Cannot write {}: {err}", path.display())))?;
     let shown = path.display().to_string();
     println!("Installed bash completion at {shown}");
     println!("source {}", shell_quote(&shown));
@@ -85,15 +85,13 @@ fn install_for_user(script: &str) -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn install_for_user(_script: &str) -> Result<(), String> {
-    Err(log::fail(
-        "config",
-        "Bash completion install is not supported on this platform. Redirect output to print the script.",
+fn install_for_user(_script: &str) -> Result<(), Error> {
+    Err(Error::config("Bash completion install is not supported on this platform. Redirect output to print the script.",
     ))
 }
 
 #[cfg(target_os = "linux")]
-fn completion_file() -> Result<PathBuf, String> {
+fn completion_file() -> Result<PathBuf, Error> {
     Ok(data_home()?
         .join("bash-completion")
         .join("completions")
@@ -101,7 +99,7 @@ fn completion_file() -> Result<PathBuf, String> {
 }
 
 #[cfg(target_os = "linux")]
-fn data_home() -> Result<PathBuf, String> {
+fn data_home() -> Result<PathBuf, Error> {
     if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
         if !xdg.is_empty() {
             return Ok(PathBuf::from(xdg));
@@ -109,7 +107,7 @@ fn data_home() -> Result<PathBuf, String> {
     }
     let home = std::env::var_os("HOME")
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| log::fail("config", "HOME is not set; cannot install bash completion"))?;
+        .ok_or_else(|| Error::config("HOME is not set; cannot install bash completion"))?;
     Ok(PathBuf::from(home).join(".local").join("share"))
 }
 

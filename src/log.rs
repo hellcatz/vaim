@@ -63,31 +63,6 @@ pub fn debug(component: &str, message: &str) {
     emit(Level::Debug, component, message);
 }
 
-/// Fatal error carried to `main`, which logs it once.
-/// A tab separates the component from the message.
-pub fn fail(component: &str, message: impl AsRef<str>) -> String {
-    format!("{component}\t{}", message.as_ref())
-}
-
-/// Tag `err` when a caller has not already chosen a component.
-pub fn tag(component: &str, err: String) -> String {
-    if let Some((head, tail)) = err.split_once('\t') {
-        if !head.is_empty() && !tail.is_empty() && !head.contains(' ') {
-            return err;
-        }
-    }
-    fail(component, err)
-}
-
-pub fn split_error(err: &str) -> (&str, &str) {
-    match err.split_once('\t') {
-        Some((component, message)) if !component.is_empty() && !message.is_empty() => {
-            (component, message)
-        }
-        _ => ("main", err),
-    }
-}
-
 /// Keep the C ABI logger in the binary. Native code calls it by name.
 pub fn anchor() {
     std::hint::black_box(vaim_log as *const ());
@@ -211,11 +186,23 @@ fn format_line(elapsed: f64, level: &str, component: &str, message: &str) -> Str
 }
 
 /// Quote pool-supplied text so it cannot look like a miner log line.
-/// The body is flattened, `"` and `\` are escaped, and `[` `]` become
-/// parentheses. The body is at most 240 bytes.
+/// The body is flattened, bytes outside printable ASCII (0x20-0x7E) are
+/// removed, `"` and `\` are escaped, and `[` `]` become parentheses.
+/// The body is at most 240 bytes. Error text, `client.show_message`, and
+/// a pool echo of the user agent all pass through here before display.
+/// Replace a configured pool password before a received line is formatted.
+/// A password shorter than two characters is left alone. The default is `x`,
+/// and redacting one character would hide unrelated text.
+pub(crate) fn redact_password(line: &str, password: &str) -> String {
+    if password.len() < 2 {
+        return line.to_string();
+    }
+    line.replace(password, "***")
+}
+
 pub fn pool_field(text: &str) -> String {
     const CAP: usize = 240;
-    let flat = flatten(text);
+    let flat = printable_ascii(&flatten(text));
     let mut body = String::new();
     for ch in flat.chars() {
         let extra = match ch {
@@ -236,6 +223,14 @@ pub fn pool_field(text: &str) -> String {
         }
     }
     format!("\"{body}\"")
+}
+
+/// Keep bytes from 0x20 through 0x7E. Every other byte is removed.
+pub fn printable_ascii(text: &str) -> String {
+    text.bytes()
+        .filter(|byte| (0x20..=0x7E).contains(byte))
+        .map(|byte| byte as char)
+        .collect()
 }
 
 fn flatten(text: &str) -> String {
@@ -354,11 +349,15 @@ pub unsafe extern "C" fn vaim_log(
     component: *const libc::c_char,
     message: *const libc::c_char,
 ) {
-    if component.is_null() || message.is_null() {
-        return;
-    }
-    // SAFETY: the caller upheld the contract above.
-    let component = unsafe { std::ffi::CStr::from_ptr(component) }.to_string_lossy();
-    let message = unsafe { std::ffi::CStr::from_ptr(message) }.to_string_lossy();
-    emit(Level::from_c(level), &component, &message);
+    // A panic must not unwind into native code. The result is dropped so the
+    // callback returns normally either way.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if component.is_null() || message.is_null() {
+            return;
+        }
+        // SAFETY: the caller upheld the contract above.
+        let component = unsafe { std::ffi::CStr::from_ptr(component) }.to_string_lossy();
+        let message = unsafe { std::ffi::CStr::from_ptr(message) }.to_string_lossy();
+        emit(Level::from_c(level), &component, &message);
+    }));
 }

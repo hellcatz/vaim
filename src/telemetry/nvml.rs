@@ -4,7 +4,9 @@
 
 use std::ffi::{CStr, CString};
 
-use super::{ClocksMhz, GpuReading, PciAddr};
+use super::{GpuReading, PciAddr};
+
+use crate::sensors::ClocksMhz;
 
 const NVML_SUCCESS: i32 = 0;
 const NVML_TEMPERATURE_GPU: i32 = 0;
@@ -170,7 +172,7 @@ fn clock_mhz(clock: ClockFn, device: *mut libc::c_void, kind: i32) -> Option<u32
 
 fn load<T: Copy>(lib: *mut libc::c_void, name: &CStr) -> Option<T> {
     assert!(
-        std::mem::size_of::<T>() == std::mem::size_of::<*mut libc::c_void>(),
+        size_of::<T>() == size_of::<*mut libc::c_void>(),
         "NVML symbol type must be one pointer wide"
     );
     // SAFETY: dlsym returns null or a function pointer for `name`. The assert

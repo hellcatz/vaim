@@ -6,6 +6,7 @@
 //! bold and flag names are colored only on a terminal, and only when the
 //! user did not ask for plain text. `vaim --help OPTION` prints one flag.
 
+use crate::error::Error;
 use std::io::{self, IsTerminal, Write};
 use std::sync::OnceLock;
 
@@ -23,18 +24,25 @@ struct Group {
 
 const LONG_CONFIG: &str = "\
 JSON defaults. Command-line flags override the file.
+-c also accepts an http:// or https:// URL. http:// is not encrypted.
+A URL ignores api-bind, api-allow, proxy, trust-pool, background, and per-pool trust and proxy.
+A redirect that changes the host is refused. The final URL is logged.
 With no -c and no URL, vaim loads config.json beside the binary, then the file ccminer.conf when it is present.
 config.json.example is the key list. It is not loaded on its own.
 Accepted switches include -d, -t, -b, -q, and the pool flags.
-Switches that are accepted and ignored: --intensity, --no-longpoll, and --benchmark.
--k, --cert, and --api-remote are rejected.";
+Switches that are accepted and ignored: --no-longpoll, --no-gbt, --benchmark, --hide-diff, --show-diff, and --syslog.
+Old miner and API value flags that are accepted and ignored: -i, --intensity, -f, --diff-factor, -m, --diff-multiplier, -s, --scantime, -N, --statsavg, -l, --lookup-gap, -L, --launch-config, --cuda-schedule, --cpu-affinity, --max-temp, --max-diff, --max-rate, --max-log-rate, --plimit, --tlimit, --led, --clocks, --pstate, --vote, --resume, --resume-temp, --resume-pause, --api-groups, --api-description, and --api-mcast.
+-k, --cert, --api-remote, and --no-stratum are rejected.";
 
 const LONG_CPU: &str = "\
 CPU workers, fastest cores first.
 --cpu with no count uses every allowed core, including beside --gpu.
 With no --cpu, no -t, and no device list, every allowed core is used.
 A device list without --cpu or -t leaves the CPU idle.
-More workers than cores still run. Using every core logs a note.";
+0 turns the CPU off. With the CPU off and no GPU selected, the miner stops.
+The maximum is twice the allowed core count. A higher count is an error.
+More workers than cores, up to that maximum, still run and log a warning.
+Using every core logs a note.";
 
 const LONG_PRIORITY: &str = "\
 0 is idle, 1 is below normal, and 2 is the OS default.
@@ -69,7 +77,7 @@ An unknown VAIM_OPENCL_MODE warns and uses lanes.";
 
 const LONG_OPENCL_BATCH: &str = "\
 Largest nonce count in one GPU launch.
-A power of two from 65536 to 2097152. 64k, 128k, 256k, 512k, 1m, and 2m
+A power of two from 65536 to 2097152. 64k, 128k, 132k, 256k, 512k, 1m, and 2m
 are the same sizes. 131072 is the default.
 One scratch buffer holds the launch. A device that cannot hold the request
 uses the next smaller size. The scratch log prints requested and nonces.
@@ -94,18 +102,23 @@ Accept only these hosts. A non-loopback bind needs this list.
 A loopback bind with no list accepts local reads and does not change the miner.
 There is no password.
 A bare address or W: may quit, seturl, switchpool, pause, and resume.
-R: may only read.";
+R: may only read. The longest prefix wins, and R: on that prefix is read-only.";
 
 const LONG_RETRIES: &str = "\
 0 stops or switches on the first failure. -1 keeps trying.
+A count of 1 or more stops or switches on that failed connect.
 One pool waits 300s to connect, pauses 30s, and keeps retrying.
-Several pools wait 60s, pause 5s, and retry once before the next pool.
+Several pools wait 60s, pause 5s, and switch on the first failed connect.
 -R and -T set the pause and the timeout for any pool count.";
 
 const LONG_TRUST: &str = "\
 Follow a pool client.reconnect host and port. Off by default.
+The wallet and password are sent to the new host.
 A different host or port is ignored unless this is set, and the miner reconnects to the configured pool.
-The next connection keeps TLS and the wallet. The configured URL does not change.
+The next connection keeps TLS. The configured URL does not change.
+A redirect to loopback, a private address, a link-local address, or an unspecified address is refused unless the pool address is already that same kind, including an IPv4-mapped form.
+At most 3 redirects are followed on one connection. The DNS lookup times out.
+The check resolves the name, and connecting resolves it again, so a DNS change between those lookups can still reach a different address.
 An empty host or port stays as it is. The wait is at most 300 seconds and stops when vaim is asked to shut down.
 A bad host or port reconnects to the configured pool.
 The config key trust-pool is the same switch. A pool in the pools list can set its own.
@@ -158,8 +171,8 @@ const GROUPS: &[Group] = &[
         title: "Pool",
         items: &[
             Item {
-                flags: "-c, --config FILE",
-                text: "JSON defaults. Command-line flags override the file.\nBeside the binary: config.json, then the file ccminer.conf.",
+                flags: "-c, --config FILE|URL",
+                text: "JSON defaults, or an http(s) URL. Command-line flags override the file.\nBeside the binary: config.json, then the file ccminer.conf.",
                 long: Some(LONG_CONFIG),
                 names: &["c", "config"],
             },
@@ -170,13 +183,13 @@ const GROUPS: &[Group] = &[
                 names: &["o", "url", "pool"],
             },
             Item {
-                flags: "-u, --user WALLET",
+                flags: "-u, --user, --wallet WALLET",
                 text: "wallet.worker (default: Verus Coin Foundation).",
                 long: None,
                 names: &["u", "user", "wallet"],
             },
             Item {
-                flags: "-p, --pass PASS",
+                flags: "-p, --pass, --pwd, --password PASS",
                 text: "Pool password (default x).",
                 long: None,
                 names: &["p", "pass", "password", "pwd"],
@@ -200,13 +213,13 @@ const GROUPS: &[Group] = &[
         items: &[
             Item {
                 flags: "--cpu [N]",
-                text: "CPU workers, fastest cores first. No count uses every core.",
+                text: "CPU workers, fastest cores first. No count uses every core. 0 turns the CPU off. The maximum is twice the allowed core count. More workers than cores, up to that maximum, log a warning.",
                 long: Some(LONG_CPU),
                 names: &["cpu"],
             },
             Item {
                 flags: "-t, --threads N",
-                text: "Same CPU worker count as --cpu.",
+                text: "Same CPU worker count as --cpu. 0 turns the CPU off. The maximum is twice the allowed core count. A higher count is an error. More workers than cores, up to that maximum, still run and log a warning.",
                 long: None,
                 names: &["t", "threads"],
             },
@@ -253,7 +266,7 @@ const GROUPS: &[Group] = &[
             },
             Item {
                 flags: "--opencl-platform NAME",
-                text: "Use this OpenCL platform and no other.",
+                text: "Use this OpenCL platform and no other. VAIM_OPENCL=0 turns the OpenCL probe off.",
                 long: Some(LONG_OPENCL),
                 names: &["opencl-platform"],
             },
@@ -265,7 +278,7 @@ const GROUPS: &[Group] = &[
             },
             Item {
                 flags: "--opencl-bench",
-                text: "With an explicit mode, time each kernel that matched the CPU, then mine with it.",
+                text: "With an explicit mode, time each kernel that matched the CPU, then mine with it. Any VAIM_OPENCL_BENCH value does that when this flag is unset.",
                 long: None,
                 names: &["opencl-bench"],
             },
@@ -317,7 +330,7 @@ const GROUPS: &[Group] = &[
             },
             Item {
                 flags: "--api-allow LIST",
-                text: "Hosts that may connect. A bare address or W: may change the miner. R: reads. With no list, loopback is read-only.",
+                text: "Hosts that may connect. A bare address or W: may change the miner. R: reads. The longest prefix wins. With no list, loopback is read-only.",
                 long: Some(LONG_ALLOW),
                 names: &["api-allow"],
             },
@@ -346,13 +359,13 @@ const GROUPS: &[Group] = &[
             },
             Item {
                 flags: "--trust-pool",
-                text: "Follow a pool client.reconnect host and port. Off by default.",
+                text: "Follow a pool client.reconnect host and port. The wallet and password are sent to the new host. Off by default.",
                 long: Some(LONG_TRUST),
                 names: &["trust-pool"],
             },
             Item {
                 flags: "-r, --retries N",
-                text: "Failed connects to retry. 0 stops, -1 keeps trying.",
+                text: "Nth failed connect stops or switches. 0 stops on the first, -1 keeps trying.",
                 long: Some(LONG_RETRIES),
                 names: &["r", "retries"],
             },
@@ -465,13 +478,204 @@ const GROUPS: &[Group] = &[
             },
         ],
     },
+    Group {
+        title: "Compatibility",
+        items: &[
+            Item {
+                flags: "--no-longpoll",
+                text: "Accepted and ignored.",
+                long: None,
+                names: &["no-longpoll"],
+            },
+            Item {
+                flags: "--no-gbt",
+                text: "Accepted and ignored.",
+                long: None,
+                names: &["no-gbt"],
+            },
+            Item {
+                flags: "--benchmark",
+                text: "Accepted and ignored.",
+                long: None,
+                names: &["benchmark"],
+            },
+            Item {
+                flags: "--hide-diff",
+                text: "Accepted and ignored.",
+                long: None,
+                names: &["hide-diff"],
+            },
+            Item {
+                flags: "--show-diff",
+                text: "Accepted and ignored.",
+                long: None,
+                names: &["show-diff"],
+            },
+            Item {
+                flags: "--syslog",
+                text: "Accepted and ignored.",
+                long: None,
+                names: &["syslog"],
+            },
+            Item {
+                flags: "-i, --intensity N",
+                text: "Accepted and ignored.",
+                long: None,
+                names: &["i", "intensity"],
+            },
+            Item {
+                flags: "-f, --diff-factor N",
+                text: "Accepted and ignored.",
+                long: None,
+                names: &["f", "diff-factor"],
+            },
+            Item {
+                flags: "-m, --diff-multiplier N",
+                text: "Accepted and ignored.",
+                long: None,
+                names: &["m", "diff-multiplier"],
+            },
+            Item {
+                flags: "-s, --scantime N",
+                text: "Accepted and ignored.",
+                long: None,
+                names: &["s", "scantime"],
+            },
+            Item {
+                flags: "-N, --statsavg N",
+                text: "Accepted and ignored.",
+                long: None,
+                names: &["N", "statsavg"],
+            },
+            Item {
+                flags: "-l, --lookup-gap N",
+                text: "Accepted and ignored.",
+                long: None,
+                names: &["l", "lookup-gap"],
+            },
+            Item {
+                flags: "-L, --launch-config N",
+                text: "Accepted and ignored.",
+                long: None,
+                names: &["L", "launch-config"],
+            },
+            Item {
+                flags: "--cuda-schedule N",
+                text: "Accepted and ignored.",
+                long: None,
+                names: &["cuda-schedule"],
+            },
+            Item {
+                flags: "--cpu-affinity N",
+                text: "Accepted and ignored.",
+                long: None,
+                names: &["cpu-affinity"],
+            },
+            Item {
+                flags: "--max-temp N",
+                text: "Accepted and ignored.",
+                long: None,
+                names: &["max-temp"],
+            },
+            Item {
+                flags: "--max-diff N",
+                text: "Accepted and ignored.",
+                long: None,
+                names: &["max-diff"],
+            },
+            Item {
+                flags: "--max-rate N",
+                text: "Accepted and ignored.",
+                long: None,
+                names: &["max-rate"],
+            },
+            Item {
+                flags: "--max-log-rate N",
+                text: "Accepted and ignored.",
+                long: None,
+                names: &["max-log-rate"],
+            },
+            Item {
+                flags: "--plimit N",
+                text: "Accepted and ignored.",
+                long: None,
+                names: &["plimit"],
+            },
+            Item {
+                flags: "--tlimit N",
+                text: "Accepted and ignored.",
+                long: None,
+                names: &["tlimit"],
+            },
+            Item {
+                flags: "--led N",
+                text: "Accepted and ignored.",
+                long: None,
+                names: &["led"],
+            },
+            Item {
+                flags: "--clocks N",
+                text: "Accepted and ignored.",
+                long: None,
+                names: &["clocks"],
+            },
+            Item {
+                flags: "--pstate N",
+                text: "Accepted and ignored.",
+                long: None,
+                names: &["pstate"],
+            },
+            Item {
+                flags: "--vote N",
+                text: "Accepted and ignored.",
+                long: None,
+                names: &["vote"],
+            },
+            Item {
+                flags: "--resume N",
+                text: "Accepted and ignored.",
+                long: None,
+                names: &["resume"],
+            },
+            Item {
+                flags: "--resume-temp N",
+                text: "Accepted and ignored.",
+                long: None,
+                names: &["resume-temp"],
+            },
+            Item {
+                flags: "--resume-pause N",
+                text: "Accepted and ignored.",
+                long: None,
+                names: &["resume-pause"],
+            },
+            Item {
+                flags: "--api-groups N",
+                text: "Accepted and ignored.",
+                long: None,
+                names: &["api-groups"],
+            },
+            Item {
+                flags: "--api-description N",
+                text: "Accepted and ignored.",
+                long: None,
+                names: &["api-description"],
+            },
+            Item {
+                flags: "--api-mcast N",
+                text: "Accepted and ignored.",
+                long: None,
+                names: &["api-mcast"],
+            },
+        ],
+    },
 ];
 
 const INDENT: usize = 2;
 const GAP: usize = 2;
 
 /// Print full help, or one flag when `topic` is set.
-pub fn print(topic: Option<&str>) -> Result<(), String> {
+pub fn print(topic: Option<&str>) -> Result<(), Error> {
     let color = help_color();
     if color {
         crate::log::enable_console_color();
@@ -493,8 +697,8 @@ fn help_color() -> bool {
     crate::log::color_enabled() && io::stdout().is_terminal()
 }
 
-fn log_fail(message: &str) -> String {
-    crate::log::fail("config", message)
+fn log_fail(message: &str) -> Error {
+    Error::config(message)
 }
 
 fn render_all(color: bool, width: usize) -> String {
@@ -531,7 +735,7 @@ fn render_all(color: bool, width: usize) -> String {
     lines.join("\n")
 }
 
-fn render_topic(topic: &str, color: bool, width: usize) -> Result<String, String> {
+fn render_topic(topic: &str, color: bool, width: usize) -> Result<String, Error> {
     let name = topic.trim().trim_start_matches('-');
     let item = find_item(name)
         .ok_or_else(|| log_fail(&format!("Unknown help topic={topic}; run vaim --help")))?;
@@ -788,6 +992,7 @@ pub(crate) fn bash_completion_script(shells: &str) -> String {
     script.push_str("    case \"${prev}\" in\n");
     let mode_words = crate::hash::mode_words();
     push_words(&mut script, "--mode", &mode_words);
+    push_words(&mut script, "--opencl-mode", "single lanes sparse");
     push_words(&mut script, "--cpu-priority", "0 1 2 3 4 5");
     push_words(&mut script, "--completions", shells);
     push_files(&mut script, "-c|--config", None);

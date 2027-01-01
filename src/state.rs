@@ -14,7 +14,7 @@ const RECENT_WINDOW: Duration = Duration::from_secs(10);
 /// still counts.
 const HASH_WINDOW_US: u64 = 1_000_000;
 
-use crate::hash::StopFlag;
+use crate::hash::{StopFlag, StopRegistry};
 use crate::log::round3;
 use crate::socks::Proxy;
 use crate::stratum::{PoolEndpoint, WorkTemplate};
@@ -140,20 +140,20 @@ pub struct RetryPlan {
     pub pause_drop: Duration,
     /// A failed dial moves to the next pool that is not disabled.
     pub rotate: bool,
-    /// Failed connects to retry on this pool. The next failure switches, or
-    /// stops when this is the only pool. Absent means the count never fires.
+    /// Failed connects on this pool. Reaching this count switches, or stops
+    /// when this is the only pool. Absent means the count never fires.
     pub give_up_after: Option<u32>,
 }
 
-/// How many failed connects a pool gets before the next pool, or before exit.
+/// How many failed connects a pool gets before it switches or the process exits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GiveUp {
-    /// One pool keeps trying. Several pools retry once, then switch.
+    /// One pool keeps trying. Several pools switch on the first failed connect.
     Default,
     /// `-r -1`. The count never stops the process. Several pools still
     /// move to the next pool after each failed connect.
     Forever,
-    /// `-r N`. Retry this many failed connects, then switch or stop.
+    /// `-r N`. The Nth failed connect switches or stops. 0 uses the first.
     After(u32),
 }
 
@@ -186,7 +186,7 @@ pub struct Snapshot {
     pub active_pool: usize,
     pub pool_views: Vec<PoolView>,
     /// Latest CPU, GPU, and worker sensors. Fields are null when unread.
-    pub sensors: crate::telemetry::SensorReport,
+    pub sensors: crate::sensors::SensorReport,
 }
 
 /// No thermal hold.
@@ -234,7 +234,7 @@ pub struct Shared {
     /// API and thermal holds. The hash loop loads these and does not take a lock.
     holds: Vec<WorkerHold>,
     /// Latest sensor snapshot. Hash threads do not take this lock.
-    sensors: Mutex<crate::telemetry::SensorReport>,
+    sensors: Mutex<crate::sensors::SensorReport>,
     start: Instant,
     connect_one: Duration,
     connect_many: Duration,
@@ -284,7 +284,7 @@ impl Shared {
             gpu_names: gpu_names.iter().map(|name| (*name).to_string()).collect(),
             worker_count: workers,
             holds: (0..workers).map(|_| WorkerHold::new()).collect(),
-            sensors: Mutex::new(crate::telemetry::SensorReport::default()),
+            sensors: Mutex::new(crate::sensors::SensorReport::default()),
             stats: Mutex::new(Stats {
                 workers: (0..workers)
                     .map(|_| WorkerMeter {
@@ -690,14 +690,16 @@ impl Shared {
     /// Drop a worker's stop handle. Call this before freeing its hasher.
     /// `interrupt` holds this same lock while it signals, so a removed
     /// handle is not signaled after the call returns.
-    pub fn unregister_stop(&self, stop: StopFlag) {
+    pub fn unregister_stop(&self, stop: &StopFlag) {
         guard(&self.stops).retain(|existing| !existing.same_hasher(stop));
     }
 
     pub fn interrupt(&self) {
-        for stop in guard(&self.stops).iter() {
-            stop.set(true);
-        }
+        let stops = guard(&self.stops);
+        // SAFETY: this lock is held for the stores. `unregister_stop` takes
+        // the same lock and returns only after the flag is gone, and the
+        // worker frees the hasher only after that unregister returns.
+        unsafe { crate::hash::signal_stops(&stops) };
     }
 
     /// Stop hashing and drop the pool socket. The control `quit` command uses this.
@@ -713,6 +715,16 @@ impl Shared {
         self.connected.store(true, Ordering::Relaxed);
         self.connected_pool
             .store(self.active.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+}
+
+impl StopRegistry for Arc<Shared> {
+    fn register_stop(&self, flag: StopFlag) {
+        Shared::register_stop(self, flag);
+    }
+
+    fn unregister_stop(&self, flag: &StopFlag) {
+        Shared::unregister_stop(self, flag);
     }
 }
 
@@ -945,14 +957,14 @@ impl Shared {
 }
 
 impl Shared {
-    pub(crate) fn store_sensors(&self, report: crate::telemetry::SensorReport) {
+    pub(crate) fn store_sensors(&self, report: crate::sensors::SensorReport) {
         *guard(&self.sensors) = report;
     }
 
-    pub(crate) fn sensors_report(&self) -> crate::telemetry::SensorReport {
+    pub(crate) fn sensors_report(&self) -> crate::sensors::SensorReport {
         let mut report = guard(&self.sensors).clone();
         self.stamp_reasons(&mut report);
-        crate::telemetry::finish_report(&mut report);
+        crate::sensors::finish_report(&mut report);
         report
     }
 
@@ -1017,7 +1029,7 @@ impl Shared {
         }
     }
 
-    fn stamp_reasons(&self, report: &mut crate::telemetry::SensorReport) {
+    fn stamp_reasons(&self, report: &mut crate::sensors::SensorReport) {
         let cpu_count = self.worker_count.saturating_sub(self.gpu_names.len());
         let mut cpu_reason = None;
         for index in 0..cpu_count {

@@ -9,9 +9,11 @@
 //! sent it.
 //! A launch with no device flag and no `--cpu` or `-t` uses every CPU.
 //! CPU workers pin one thread to each physical core first, then SMT siblings,
-//! fastest first. Using every core logs a note.
-//! More workers than cores logs a warning and still runs. Each pinned worker
-//! sizes its lane count from 80% of that core's share of the L2 and how many
+//! fastest first. `--cpu 0` turns the CPU off. With the CPU off and no GPU
+//! selected, the miner stops. The maximum is twice the allowed core count,
+//! and a higher count is an error. Using every core logs a note. A count
+//! above the core count, up to that maximum, logs a warning and still runs.
+//! Each pinned worker sizes its lane count from 80% of that core's share of the L2 and how many
 //! workers share it, rounded to the nearest multiple of 8 and clamped to
 //! 8..=64. `--lanes-width N` uses N for every CPU worker.
 //! `--mode portable` hashes one nonce at a time with the portable implementation.
@@ -34,7 +36,7 @@
 //! reuses a matching GPU and measures the rest. `--retune` measures those GPUs
 //! again. A set `--opencl-mode` or `VAIM_OPENCL_MODE` is kept and does not
 //! change the GPU records.
-//! `--cpu` with no count uses every core. `-t` sets a CPU worker count.
+//! `--cpu` with no count uses every core. `-t` sets the same count. 0 turns the CPU off.
 //! `--gpu` with no list opens every device, up to 8. A list selects 0-based
 //! devices and, without a CPU count, leaves the CPU idle.
 //! `--opencl-mode` selects single, lanes, or sparse for every GPU.
@@ -67,7 +69,9 @@
 
 mod affinity;
 mod completions;
+mod config;
 mod control;
+mod error;
 mod hash;
 mod help;
 mod interrupt;
@@ -77,15 +81,28 @@ mod miner;
 #[cfg(feature = "opencl")]
 mod opencl_pick;
 mod priority;
+mod probe;
+mod sensors;
+mod session;
 mod socks;
 mod solver;
 mod state;
 mod stratum;
 pub mod telemetry;
+mod tls;
 mod tune;
 
+pub use config::{
+    config_redirect_stays_on_host, load_config_json, reject_config_userinfo, LoadedConfig,
+};
+pub use control::{control_pool_fields, parse_allow, scrub_control_field, writes_allowed};
+pub use error::Error;
+pub use job::{parsed_solution_hex, splice_solution};
 pub use log::error;
-pub use log::split_error;
+pub use session::{SentSolutions, ShareQueue, SENT_SOLUTION_CAP, SHARE_QUEUE_CAP};
+pub use stratum::{
+    classify_share_target, hash_meets_nbits, redirect_address_allowed, REDIRECT_HOP_CAP,
+};
 
 /// Publish the rusticl driver list before any worker exists.
 /// A value already in the environment is left alone. Later OpenCL setup
@@ -103,7 +120,7 @@ fn ensure_rusticl_enable() {
     }
 }
 
-pub fn run() -> Result<(), String> {
+pub fn run() -> Result<(), Error> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if completions::requested(&args) {
         return completions::run(&args);

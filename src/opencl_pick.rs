@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::ffi::{c_char, CStr};
 
 /// Drivers rusticl will expose when `RUSTICL_ENABLE` is unset.
+#[cfg(unix)]
 pub const RUSTICL_ENABLE_DEFAULT: &str = "iris,radeonsi,nouveau";
 
 #[repr(C)]
@@ -136,6 +137,20 @@ fn c_text(ptr: *const c_char) -> String {
 /// devices to keep, already in list order.
 #[no_mangle]
 pub extern "C" fn vaim_pick_opencl_devices(
+    items: *const VaimOpenClCandidate,
+    count: usize,
+    forced: *const c_char,
+    kept: *mut u32,
+    kept_cap: usize,
+) -> i32 {
+    // A panic must not unwind into native code. Zero keeps no devices.
+    let called = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pick_opencl_devices_body(items, count, forced, kept, kept_cap)
+    }));
+    called.unwrap_or(0)
+}
+
+fn pick_opencl_devices_body(
     items: *const VaimOpenClCandidate,
     count: usize,
     forced: *const c_char,

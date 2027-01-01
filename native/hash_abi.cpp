@@ -25,7 +25,7 @@ using VaimSingleBatchFn = uint32_t (*)(const void*);
 using VaimSingleAcceptFn = int (*)(const void*);
 #endif
 
-// Rust Shape in src/hash.rs uses these values.
+// Rust Shape in src/hash/modes.rs uses these values.
 enum VaimCpuShape {
     VAIM_CPU_STOCK = 0,
     VAIM_CPU_LANES = 1,
@@ -161,8 +161,8 @@ struct VaimHasher {
     // use it. stock_lanes_off sticks after an allocation failure.
     verus_mine_lanes* stock_lanes;
     int stock_lanes_off;
-    // 1 selects the portable clhash and the portable keyed Haraka. The final
-    // digest still keeps only bytes 24..31, matching the AES share limb.
+    // 1 selects the portable clhash and the portable keyed Haraka. The
+    // re-check digest keeps all 32 bytes. Bytes 24..31 stay the share limb.
     int portable;
 #if VAIM_HAS_AES
     // Batch for the single shape. Null until that mode is set. The batch
@@ -235,11 +235,9 @@ static void store_intermediate(unsigned char* dest, uint64_t intermediate) {
 #endif
 
 static void full_hash(VaimHasher* h, uint32_t counter, unsigned char out[32]) {
-    // Full carryless multiply, then the keyed Haraka. The share test reads
-    // bytes 24..31. The AES final stores only that limb. The portable final
-    // writes all four truncated lanes, and the extra lanes are dropped.
+    // Full carryless multiply, then the full keyed Haraka. Share re-check
+    // compares all 32 bytes. The hot loops still store only bytes 24..31.
     unsigned char* cur = h->vh->CurBuffer();
-    std::memset(out, 0, 32);
     const uint64_t intermediate = clhash_nonce(h, counter);
 #if VAIM_HAS_AES
     _mm_store_si128(
@@ -252,14 +250,12 @@ static void full_hash(VaimHasher* h, uint32_t counter, unsigned char out[32]) {
     const u128* rc = h->hashKey + (intermediate & 511u);
 #if VAIM_HAS_AES
     if (!h->portable) {
-        (*CVerusHashV2::haraka512KeyedFunction)(out, cur, rc);
+        haraka512_keyed(out, cur, rc);
         refresh_key(h);
         return;
     }
 #endif
-    alignas(16) unsigned char wide[32];
-    haraka512_port_keyed(wide, cur, rc);
-    std::memcpy(out + 24, wide + 24, 8);
+    haraka512_port_keyed(out, cur, rc);
     refresh_key(h);
 }
 
